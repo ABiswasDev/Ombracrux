@@ -1,13 +1,11 @@
-use crate::format::FORMAT_VERSION;
+use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
+use crate::format::CipherSuite;
 use byteorder::{BigEndian, ReadBytesExt};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::Component;
 use tar::Archive;
-
-const CHUNK_SIZE: usize = 1024 * 1024;
-const AEAD_TAG_SIZE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
@@ -17,40 +15,15 @@ pub struct VerifyReport {
     pub chunks_verified: u64,
 }
 
-fn derive_nonce(prefix: &[u8; 16], chunk_index: u64) -> XNonce {
-    let mut nonce_bytes = [0u8; 24];
-    nonce_bytes[..16].copy_from_slice(prefix);
-    nonce_bytes[16..].copy_from_slice(&chunk_index.to_be_bytes());
-
-    *XNonce::from_slice(&nonce_bytes)
-}
-
-fn construct_aad(
-    bundle_id: &[u8; 16],
-    chunk_index: u64,
-    plaintext_len: u32,
-    total_plaintext_len: u64,
-    is_final: bool,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(39);
-
-    aad.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
-    aad.extend_from_slice(bundle_id);
-    aad.extend_from_slice(&chunk_index.to_be_bytes());
-    aad.extend_from_slice(&plaintext_len.to_be_bytes());
-    aad.extend_from_slice(&total_plaintext_len.to_be_bytes());
-    aad.push(u8::from(is_final));
-
-    aad
-}
-
 struct AuthenticatedVerifyReader<R: Read> {
     inner: R,
-    cipher: XChaCha20Poly1305,
+    cipher: StreamCipher,
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     chunk_index: u64,
     total_plaintext_len: u64,
+    batch_limit: usize,
+    pending_chunks: VecDeque<Vec<u8>>,
     buffer: Vec<u8>,
     cursor: usize,
     seen_final: bool,
@@ -59,59 +32,118 @@ struct AuthenticatedVerifyReader<R: Read> {
 impl<R: Read> AuthenticatedVerifyReader<R> {
     fn new(
         inner: R,
-        master_key: &[u8; 32],
+        cipher_suite: CipherSuite,
+        master_key: &[u8],
         bundle_id: [u8; 16],
         base_nonce_prefix: [u8; 16],
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let cipher = StreamCipher::new(cipher_suite, master_key)?;
+
+        Ok(Self {
             inner,
-            cipher: XChaCha20Poly1305::new(master_key.into()),
+            cipher,
             bundle_id,
             base_nonce_prefix,
             chunk_index: 0,
             total_plaintext_len: 0,
+            batch_limit: parallel_batch_limit(),
+            pending_chunks: VecDeque::new(),
             buffer: Vec::new(),
             cursor: 0,
             seen_final: false,
-        }
+        })
     }
 
-    fn read_next_authenticated_chunk(&mut self) -> io::Result<bool> {
+    fn read_next_authenticated_batch(&mut self) -> io::Result<bool> {
         if self.seen_final {
             return Ok(false);
         }
 
-        let frame_len = match self.inner.read_u32::<BigEndian>() {
-            Ok(len) => len as usize,
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+        let tag_overhead = self.cipher.suite().tag_overhead();
+        let mut raw_chunks: Vec<(u64, Vec<u8>)> = Vec::with_capacity(self.batch_limit);
+        let mut final_tag: Option<Vec<u8>> = None;
+
+        while raw_chunks.len() < self.batch_limit {
+            let frame_len = match self.inner.read_u32::<BigEndian>() {
+                Ok(len) => len as usize,
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Truncated share stream: missing authenticated final record",
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+
+            if frame_len == tag_overhead {
+                let mut tag_buf = vec![0u8; tag_overhead];
+                self.inner.read_exact(&mut tag_buf)?;
+                final_tag = Some(tag_buf);
+                break;
+            }
+
+            if frame_len < tag_overhead || frame_len > CHUNK_SIZE + tag_overhead {
                 return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Truncated share stream: missing authenticated final record",
+                    io::ErrorKind::InvalidData,
+                    "Invalid encrypted frame size in share stream",
                 ));
             }
-            Err(err) => return Err(err),
-        };
 
-        if frame_len == AEAD_TAG_SIZE {
-            let mut final_tag = [0u8; AEAD_TAG_SIZE];
-            self.inner.read_exact(&mut final_tag)?;
+            let mut ciphertext = vec![0u8; frame_len];
+            self.inner.read_exact(&mut ciphertext)?;
 
-            let final_aad = construct_aad(
-                &self.bundle_id,
-                self.chunk_index,
-                0,
-                self.total_plaintext_len,
-                true,
-            );
-            let final_nonce = derive_nonce(&self.base_nonce_prefix, self.chunk_index);
+            let expected_plaintext_len = frame_len - tag_overhead;
+            let current_index = self.chunk_index;
 
+            self.total_plaintext_len = self
+                .total_plaintext_len
+                .checked_add(expected_plaintext_len as u64)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Plaintext stream size overflow")
+                })?;
+
+            self.chunk_index = self.chunk_index.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Chunk counter overflow")
+            })?;
+
+            raw_chunks.push((current_index, ciphertext));
+        }
+
+        if !raw_chunks.is_empty() {
+            let cipher = &self.cipher;
+            let bundle_id = &self.bundle_id;
+            let base_nonce_prefix = &self.base_nonce_prefix;
+
+            let decrypted: io::Result<Vec<Vec<u8>>> = raw_chunks
+                .into_par_iter()
+                .map(|(idx, ciphertext)| {
+                    cipher
+                        .decrypt_chunk(bundle_id, base_nonce_prefix, idx, &ciphertext)
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Chunk {idx} failed {} authentication",
+                                    cipher.suite().display_name()
+                                ),
+                            )
+                        })
+                })
+                .collect();
+
+            for plaintext in decrypted? {
+                self.pending_chunks.push_back(plaintext);
+            }
+        }
+
+        if let Some(tag_buf) = final_tag {
             self.cipher
-                .decrypt(
-                    &final_nonce,
-                    Payload {
-                        msg: &final_tag,
-                        aad: &final_aad,
-                    },
+                .verify_final_record(
+                    &self.bundle_id,
+                    &self.base_nonce_prefix,
+                    self.chunk_index,
+                    self.total_plaintext_len,
+                    &tag_buf,
                 )
                 .map_err(|_| {
                     io::Error::new(
@@ -130,77 +162,44 @@ impl<R: Read> AuthenticatedVerifyReader<R> {
             }
 
             self.seen_final = true;
-            self.buffer.clear();
-            self.cursor = 0;
-            return Ok(false);
         }
 
-        if frame_len < AEAD_TAG_SIZE || frame_len > CHUNK_SIZE + AEAD_TAG_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid encrypted frame size in share stream",
-            ));
-        }
-
-        let mut ciphertext = vec![0u8; frame_len];
-        self.inner.read_exact(&mut ciphertext)?;
-
-        let plaintext_len = u32::try_from(frame_len - AEAD_TAG_SIZE)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Plaintext length overflow"))?;
-
-        let aad = construct_aad(&self.bundle_id, self.chunk_index, plaintext_len, 0, false);
-        let nonce = derive_nonce(&self.base_nonce_prefix, self.chunk_index);
-
-        let plaintext = self
-            .cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Chunk {} failed XChaCha20-Poly1305 authentication",
-                        self.chunk_index
-                    ),
-                )
-            })?;
-
-        self.total_plaintext_len = self
-            .total_plaintext_len
-            .checked_add(plaintext.len() as u64)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Plaintext stream size overflow")
-            })?;
-
-        self.chunk_index = self
-            .chunk_index
-            .checked_add(1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Chunk counter overflow"))?;
-
-        self.buffer = plaintext;
-        self.cursor = 0;
-        Ok(true)
+        Ok(!self.pending_chunks.is_empty())
     }
 }
 
 impl<R: Read> Read for AuthenticatedVerifyReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.cursor >= self.buffer.len() {
-            if !self.read_next_authenticated_chunk()? {
+        if out.is_empty() {
+            return Ok(0);
+        }
+
+        loop {
+            if self.cursor < self.buffer.len() {
+                let available = self.buffer.len() - self.cursor;
+                let to_copy = available.min(out.len());
+                out[..to_copy].copy_from_slice(&self.buffer[self.cursor..self.cursor + to_copy]);
+                self.cursor += to_copy;
+                return Ok(to_copy);
+            }
+
+            if let Some(next_chunk) = self.pending_chunks.pop_front() {
+                self.buffer = next_chunk;
+                self.cursor = 0;
+                continue;
+            }
+
+            self.buffer.clear();
+            self.cursor = 0;
+
+            if self.seen_final {
+                return Ok(0);
+            }
+
+            if !self.read_next_authenticated_batch()? {
                 return Ok(0);
             }
         }
-
-        let available = self.buffer.len() - self.cursor;
-        let to_copy = available.min(out.len());
-        out[..to_copy].copy_from_slice(&self.buffer[self.cursor..self.cursor + to_copy]);
-        self.cursor += to_copy;
-        Ok(to_copy)
     }
 }
 
@@ -228,16 +227,22 @@ fn validate_tar_entry_path(path: &std::path::Path) -> io::Result<()> {
 }
 
 /// Streams and authenticates an encrypted share payload completely in memory,
-/// validating every XChaCha20-Poly1305 chunk, TAR entry header, and final EOF tag
-/// without writing any files to disk.
+/// validating every AEAD chunk, TAR entry header, and final EOF tag without
+/// writing any files to disk.
 pub fn verify_payload_stream<R: Read>(
     reader: R,
-    master_key: &[u8; 32],
+    cipher_suite: CipherSuite,
+    master_key: &[u8],
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
 ) -> Result<VerifyReport, Box<dyn std::error::Error>> {
-    let mut auth_reader =
-        AuthenticatedVerifyReader::new(reader, master_key, bundle_id, base_nonce_prefix);
+    let mut auth_reader = AuthenticatedVerifyReader::new(
+        reader,
+        cipher_suite,
+        master_key,
+        bundle_id,
+        base_nonce_prefix,
+    )?;
 
     let mut files_verified = 0u64;
     let mut dirs_verified = 0u64;
@@ -304,6 +309,12 @@ mod tests {
     use std::sync::mpsc::sync_channel;
     use tempfile::tempdir;
 
+    const ALL_SUITES: [CipherSuite; 3] = [
+        CipherSuite::XChaCha20Poly1305,
+        CipherSuite::Aes256GcmSiv,
+        CipherSuite::CascadedXChaChaAes256GcmSiv,
+    ];
+
     #[test]
     fn dry_run_verify_validates_stream_without_writing_to_disk() {
         let temp = tempdir().unwrap();
@@ -312,27 +323,41 @@ mod tests {
         fs::write(sub.join("one.txt"), vec![b'a'; 1200]).unwrap();
         fs::write(temp.path().join("two.txt"), vec![b'b'; 2800]).unwrap();
 
-        let mut buffers: Vec<Vec<u8>> = (0..3).map(|_| Vec::new()).collect();
-        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
-        split_directory(temp.path(), writers, 2, 3).unwrap();
+        for suite in ALL_SUITES {
+            let mut buffers: Vec<Vec<u8>> = (0..3).map(|_| Vec::new()).collect();
+            let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+            split_directory(temp.path(), writers, 2, 3, suite).unwrap();
 
-        let mut c0 = Cursor::new(&buffers[0]);
-        let mut c1 = Cursor::new(&buffers[1]);
-        let h0 = ShareHeader::read_from(&mut c0).unwrap();
-        let h1 = ShareHeader::read_from(&mut c1).unwrap();
+            let mut c0 = Cursor::new(&buffers[0]);
+            let mut c1 = Cursor::new(&buffers[1]);
+            let h0 = ShareHeader::read_from(&mut c0).unwrap();
+            let h1 = ShareHeader::read_from(&mut c1).unwrap();
+            assert_eq!(h0.cipher_suite, suite);
+            assert_eq!(h1.cipher_suite, suite);
 
-        let key =
-            reconstruct_key(&[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()], 2).unwrap();
-        h0.verify_auth(&key).unwrap();
-        h1.verify_auth(&key).unwrap();
+            let key = reconstruct_key(
+                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                2,
+                suite.master_key_len(),
+            )
+            .unwrap();
+            h0.verify_auth(&key).unwrap();
+            h1.verify_auth(&key).unwrap();
 
-        let report =
-            verify_payload_stream(&mut c0, &key, h0.bundle_id, h0.base_nonce_prefix).unwrap();
+            let report = verify_payload_stream(
+                &mut c0,
+                h0.cipher_suite,
+                &key,
+                h0.bundle_id,
+                h0.base_nonce_prefix,
+            )
+            .unwrap();
 
-        assert_eq!(report.files_verified, 2);
-        assert_eq!(report.dirs_verified, 1);
-        assert_eq!(report.plaintext_bytes_verified, 4000);
-        assert!(report.chunks_verified >= 1);
+            assert_eq!(report.files_verified, 2);
+            assert_eq!(report.dirs_verified, 1);
+            assert_eq!(report.plaintext_bytes_verified, 4000);
+            assert!(report.chunks_verified >= 1);
+        }
     }
 
     #[test]
@@ -340,23 +365,36 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("file.txt"), b"important data").unwrap();
 
-        let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
-        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
-        split_directory(temp.path(), writers, 2, 2).unwrap();
+        for suite in ALL_SUITES {
+            let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
+            let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+            split_directory(temp.path(), writers, 2, 2, suite).unwrap();
 
-        // Flip a byte inside the encrypted ciphertext body of share 0
-        let last_idx = buffers[0].len() - 5;
-        buffers[0][last_idx] ^= 0xFF;
+            // Flip a byte inside the encrypted ciphertext body of share 0
+            let last_idx = buffers[0].len() - 5;
+            buffers[0][last_idx] ^= 0xFF;
 
-        let mut c0 = Cursor::new(&buffers[0]);
-        let mut c1 = Cursor::new(&buffers[1]);
-        let h0 = ShareHeader::read_from(&mut c0).unwrap();
-        let h1 = ShareHeader::read_from(&mut c1).unwrap();
+            let mut c0 = Cursor::new(&buffers[0]);
+            let mut c1 = Cursor::new(&buffers[1]);
+            let h0 = ShareHeader::read_from(&mut c0).unwrap();
+            let h1 = ShareHeader::read_from(&mut c1).unwrap();
 
-        let key =
-            reconstruct_key(&[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()], 2).unwrap();
+            let key = reconstruct_key(
+                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                2,
+                suite.master_key_len(),
+            )
+            .unwrap();
 
-        assert!(verify_payload_stream(&mut c0, &key, h0.bundle_id, h0.base_nonce_prefix).is_err());
+            assert!(verify_payload_stream(
+                &mut c0,
+                h0.cipher_suite,
+                &key,
+                h0.bundle_id,
+                h0.base_nonce_prefix
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -364,25 +402,37 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("file.txt"), b"authenticated payload").unwrap();
 
-        let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
-        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
-        split_directory(temp.path(), writers, 2, 2).unwrap();
+        for suite in ALL_SUITES {
+            let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
+            let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+            split_directory(temp.path(), writers, 2, 2, suite).unwrap();
 
-        // Append an extra unauthenticated byte after the final EOF frame
-        buffers[0].push(0x99);
+            // Append an extra unauthenticated byte after the final EOF frame
+            buffers[0].push(0x99);
 
-        let mut c0 = Cursor::new(&buffers[0]);
-        let mut c1 = Cursor::new(&buffers[1]);
-        let h0 = ShareHeader::read_from(&mut c0).unwrap();
-        let h1 = ShareHeader::read_from(&mut c1).unwrap();
+            let mut c0 = Cursor::new(&buffers[0]);
+            let mut c1 = Cursor::new(&buffers[1]);
+            let h0 = ShareHeader::read_from(&mut c0).unwrap();
+            let h1 = ShareHeader::read_from(&mut c1).unwrap();
 
-        let key =
-            reconstruct_key(&[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()], 2).unwrap();
+            let key = reconstruct_key(
+                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                2,
+                suite.master_key_len(),
+            )
+            .unwrap();
 
-        let err = verify_payload_stream(&mut c0, &key, h0.bundle_id, h0.base_nonce_prefix)
+            let err = verify_payload_stream(
+                &mut c0,
+                h0.cipher_suite,
+                &key,
+                h0.bundle_id,
+                h0.base_nonce_prefix,
+            )
             .unwrap_err()
             .to_string();
-        assert!(err.contains("trailing bytes"));
+            assert!(err.contains("trailing bytes"));
+        }
     }
 
     #[test]
@@ -390,68 +440,91 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("file.txt"), b"authenticated payload").unwrap();
 
-        let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
-        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
-        split_directory(temp.path(), writers, 2, 2).unwrap();
+        for suite in ALL_SUITES {
+            let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
+            let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+            split_directory(temp.path(), writers, 2, 2, suite).unwrap();
 
-        // Truncate the final 20-byte authenticated EOF frame (4B length + 16B tag)
-        let truncated_len = buffers[0].len() - 20;
-        buffers[0].truncate(truncated_len);
+            // Truncate the final authenticated EOF frame (4B length + tag_overhead)
+            let final_frame_bytes = 4 + suite.tag_overhead();
+            let truncated_len = buffers[0].len() - final_frame_bytes;
+            buffers[0].truncate(truncated_len);
 
-        let mut c0 = Cursor::new(&buffers[0]);
-        let mut c1 = Cursor::new(&buffers[1]);
-        let h0 = ShareHeader::read_from(&mut c0).unwrap();
-        let h1 = ShareHeader::read_from(&mut c1).unwrap();
+            let mut c0 = Cursor::new(&buffers[0]);
+            let mut c1 = Cursor::new(&buffers[1]);
+            let h0 = ShareHeader::read_from(&mut c0).unwrap();
+            let h1 = ShareHeader::read_from(&mut c1).unwrap();
 
-        let key =
-            reconstruct_key(&[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()], 2).unwrap();
+            let key = reconstruct_key(
+                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                2,
+                suite.master_key_len(),
+            )
+            .unwrap();
 
-        let err = verify_payload_stream(&mut c0, &key, h0.bundle_id, h0.base_nonce_prefix)
+            let err = verify_payload_stream(
+                &mut c0,
+                h0.cipher_suite,
+                &key,
+                h0.bundle_id,
+                h0.base_nonce_prefix,
+            )
             .unwrap_err()
             .to_string();
-        assert!(err.contains("missing authenticated final record"));
+            assert!(err.contains("missing authenticated final record"));
+        }
     }
 
     #[test]
     fn dry_run_verify_rejects_malformed_frame_lengths() {
-        let key = [0x11u8; 32];
         let bundle_id = [0x22u8; 16];
         let nonce_prefix = [0x33u8; 16];
 
-        // 1. Frame length smaller than AEAD_TAG_SIZE (16 bytes)
-        let mut undersized_stream = Vec::new();
-        undersized_stream.write_u32::<BigEndian>(8).unwrap();
-        undersized_stream.extend_from_slice(&[0u8; 8]);
+        for suite in ALL_SUITES {
+            let key = vec![0x11u8; suite.master_key_len()];
+            let tag_overhead = suite.tag_overhead();
 
-        let err_small = verify_payload_stream(
-            Cursor::new(&undersized_stream),
-            &key,
-            bundle_id,
-            nonce_prefix,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err_small.contains("Invalid encrypted frame size"));
+            // 1. Frame length smaller than tag_overhead
+            let small_len = tag_overhead - 1;
+            let mut undersized_stream = Vec::new();
+            undersized_stream
+                .write_u32::<BigEndian>(small_len as u32)
+                .unwrap();
+            undersized_stream.extend_from_slice(&vec![0u8; small_len]);
 
-        // 2. Frame length larger than CHUNK_SIZE + AEAD_TAG_SIZE (1 MiB + 16 bytes)
-        let mut oversized_stream = Vec::new();
-        oversized_stream
-            .write_u32::<BigEndian>((CHUNK_SIZE + AEAD_TAG_SIZE + 1) as u32)
-            .unwrap();
+            let err_small = verify_payload_stream(
+                Cursor::new(&undersized_stream),
+                suite,
+                &key,
+                bundle_id,
+                nonce_prefix,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err_small.contains("Invalid encrypted frame size"));
 
-        let err_large = verify_payload_stream(
-            Cursor::new(&oversized_stream),
-            &key,
-            bundle_id,
-            nonce_prefix,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err_large.contains("Invalid encrypted frame size"));
+            // 2. Frame length larger than CHUNK_SIZE + tag_overhead
+            let mut oversized_stream = Vec::new();
+            oversized_stream
+                .write_u32::<BigEndian>((CHUNK_SIZE + tag_overhead + 1) as u32)
+                .unwrap();
+
+            let err_large = verify_payload_stream(
+                Cursor::new(&oversized_stream),
+                suite,
+                &key,
+                bundle_id,
+                nonce_prefix,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err_large.contains("Invalid encrypted frame size"));
+        }
     }
 
     #[test]
     fn dry_run_verify_rejects_path_traversal_and_symlink_tar_entries() {
+        let suite = CipherSuite::XChaCha20Poly1305;
         let key = [0x44u8; 32];
         let bundle_id = [0x55u8; 16];
         let nonce_prefix = [0x66u8; 16];
@@ -476,6 +549,7 @@ mod tests {
         encrypt_pipeline(
             rx1,
             vec![&mut encrypted_traversal],
+            suite,
             &key,
             bundle_id,
             nonce_prefix,
@@ -484,6 +558,7 @@ mod tests {
 
         let err_traversal = verify_payload_stream(
             Cursor::new(&encrypted_traversal),
+            suite,
             &key,
             bundle_id,
             nonce_prefix,
@@ -512,6 +587,7 @@ mod tests {
         encrypt_pipeline(
             rx2,
             vec![&mut encrypted_symlink],
+            suite,
             &key,
             bundle_id,
             nonce_prefix,
@@ -520,6 +596,7 @@ mod tests {
 
         let err_symlink = verify_payload_stream(
             Cursor::new(&encrypted_symlink),
+            suite,
             &key,
             bundle_id,
             nonce_prefix,

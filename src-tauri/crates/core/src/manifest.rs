@@ -1,4 +1,4 @@
-use crate::format::ShareHeader;
+use crate::format::{CipherSuite, ShareHeader};
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -20,6 +20,7 @@ pub struct ShareChecksumEntry {
 pub struct RecoveryManifest {
     pub vault_name: String,
     pub format_version: u16,
+    pub cipher_suite: CipherSuite,
     pub bundle_id_hex: String,
     pub threshold: u8,
     pub total_shares: u8,
@@ -108,6 +109,7 @@ pub fn build_manifest(vault_name: &str, share_paths: &[PathBuf]) -> Result<Recov
     }
 
     let mut format_version = 0u16;
+    let mut cipher_suite = CipherSuite::XChaCha20Poly1305;
     let mut bundle_id = [0u8; 16];
     let mut threshold = 0u8;
     let mut total_shares = 0u8;
@@ -122,10 +124,12 @@ pub fn build_manifest(vault_name: &str, share_paths: &[PathBuf]) -> Result<Recov
 
         if idx == 0 {
             format_version = header.version;
+            cipher_suite = header.cipher_suite;
             bundle_id = header.bundle_id;
             threshold = header.threshold;
             total_shares = header.total_shares;
         } else if header.version != format_version
+            || header.cipher_suite != cipher_suite
             || header.bundle_id != bundle_id
             || header.threshold != threshold
             || header.total_shares != total_shares
@@ -161,6 +165,7 @@ pub fn build_manifest(vault_name: &str, share_paths: &[PathBuf]) -> Result<Recov
     Ok(RecoveryManifest {
         vault_name: vault_name.to_string(),
         format_version,
+        cipher_suite,
         bundle_id_hex: to_hex(&bundle_id),
         threshold,
         total_shares,
@@ -181,6 +186,14 @@ pub fn render_manifest_json(manifest: &RecoveryManifest) -> String {
         manifest.format_version
     ));
     json.push_str(&format!(
+        "  \"cipher_suite\": \"{}\",\n",
+        escape_json(manifest.cipher_suite.code())
+    ));
+    json.push_str(&format!(
+        "  \"cipher_suite_name\": \"{}\",\n",
+        escape_json(manifest.cipher_suite.display_name())
+    ));
+    json.push_str(&format!(
         "  \"bundle_id\": \"{}\",\n",
         escape_json(&manifest.bundle_id_hex)
     ));
@@ -190,7 +203,10 @@ pub fn render_manifest_json(manifest: &RecoveryManifest) -> String {
         "  \"generated_unix_secs\": {},\n",
         manifest.generated_unix_secs
     ));
-    json.push_str("  \"security_notice\": \"SHA-256 checksums detect accidental storage bit-rot only if this manifest is intact. Authoritative cryptographic authentication is enforced by Ombracrux via HMAC-SHA256 headers and XChaCha20-Poly1305 stream framing during recovery.\",\n");
+    json.push_str(&format!(
+        "  \"security_notice\": \"SHA-256 checksums detect accidental storage bit-rot only if this manifest is intact. Authoritative cryptographic authentication is enforced by Ombracrux via HMAC-SHA256 headers and {} authenticated stream framing during recovery.\",\n",
+        escape_json(manifest.cipher_suite.display_name())
+    ));
     json.push_str("  \"shares\": [\n");
 
     for (i, share) in manifest.shares.iter().enumerate() {
@@ -234,15 +250,16 @@ pub fn render_recovery_card_html(manifest: &RecoveryManifest) -> String {
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Ombracrux Recovery Card — {vault}</title>
+<title>Ombracrux Recovery Card - {vault}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; margin: 28px; line-height: 1.45; }}
   h1 {{ font-size: 1.35rem; margin-bottom: 4px; letter-spacing: 0.5px; text-transform: uppercase; }}
   .sub {{ color: #475569; font-size: 0.88rem; margin-bottom: 18px; }}
-  .meta-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }}
-  .meta-box {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }}
+  .meta-grid {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 18px; }}
+  .meta-box {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; grid-column: span 2; }}
+  .meta-box-wide {{ grid-column: span 3; }}
   .meta-label {{ font-size: 0.72rem; text-transform: uppercase; color: #64748b; font-weight: 600; }}
-  .meta-val {{ font-size: 0.95rem; font-weight: 700; margin-top: 2px; word-break: break-all; }}
+  .meta-val {{ font-size: 0.92rem; font-weight: 700; margin-top: 2px; word-break: break-word; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.8rem; }}
   th, td {{ border: 1px solid #cbd5e1; padding: 7px 8px; text-align: left; }}
   th {{ background: #f1f5f9; font-weight: 700; text-transform: uppercase; font-size: 0.72rem; }}
@@ -268,7 +285,11 @@ pub fn render_recovery_card_html(manifest: &RecoveryManifest) -> String {
       <div class="meta-label">Format Version</div>
       <div class="meta-val">v{version}</div>
     </div>
-    <div class="meta-box">
+    <div class="meta-box meta-box-wide">
+      <div class="meta-label">Encryption Cipher</div>
+      <div class="meta-val">{cipher_name}</div>
+    </div>
+    <div class="meta-box meta-box-wide">
       <div class="meta-label">Bundle ID</div>
       <div class="meta-val"><code>{bundle_id}</code></div>
     </div>
@@ -292,7 +313,7 @@ pub fn render_recovery_card_html(manifest: &RecoveryManifest) -> String {
   <div class="notice">
     <strong>Security &amp; Verification Note:</strong> This card contains zero secret keys, Shamir fragments, or source paths.
     SHA-256 checksums verify accidental media bit-rot only if this reference sheet has not been modified.
-    During restoration, Ombracrux enforces cryptographic authentication (HMAC-SHA256 headers and XChaCha20-Poly1305 authenticated framing) as the actual security control.
+    During restoration, Ombracrux enforces cryptographic authentication (HMAC-SHA256 headers and {cipher_name} authenticated framing) as the actual security control.
   </div>
 </body>
 </html>
@@ -301,6 +322,7 @@ pub fn render_recovery_card_html(manifest: &RecoveryManifest) -> String {
         threshold = manifest.threshold,
         total_shares = manifest.total_shares,
         version = manifest.format_version,
+        cipher_name = escape_html(manifest.cipher_suite.display_name()),
         bundle_id = escape_html(&manifest.bundle_id_hex),
         rows = rows
     )
@@ -373,37 +395,49 @@ mod tests {
 
     #[test]
     fn manifest_and_html_card_stream_checksums_and_omit_source_paths() {
-        let temp = tempdir().unwrap();
-        let src = temp.path().join("Confidential_Source_Dir_Name");
-        let out = temp.path().join("out");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&out).unwrap();
-        fs::write(src.join("secret.txt"), b"top secret payload").unwrap();
+        for (idx, suite) in [
+            CipherSuite::XChaCha20Poly1305,
+            CipherSuite::Aes256GcmSiv,
+            CipherSuite::CascadedXChaChaAes256GcmSiv,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let temp = tempdir().unwrap();
+            let src = temp.path().join("Confidential_Source_Dir_Name");
+            let out = temp.path().join("out");
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&out).unwrap();
+            fs::write(src.join("secret.txt"), b"top secret payload").unwrap();
 
-        let share_paths: Vec<PathBuf> = (1..=3)
-            .map(|i| out.join(format!("TestVault.part{i}.ombracrx")))
-            .collect();
-        let files: Vec<File> = share_paths
-            .iter()
-            .map(|p| File::create(p).unwrap())
-            .collect();
+            let vault_name = format!("TestVault_{idx}");
+            let share_paths: Vec<PathBuf> = (1..=3)
+                .map(|i| out.join(format!("{vault_name}.part{i}.ombracrx")))
+                .collect();
+            let files: Vec<File> = share_paths
+                .iter()
+                .map(|p| File::create(p).unwrap())
+                .collect();
 
-        split_directory(&src, files, 2, 3).unwrap();
+            split_directory(&src, files, 2, 3, suite).unwrap();
 
-        let generated = write_recovery_files(&out, "TestVault", &share_paths).unwrap();
-        assert!(generated.manifest_path.exists());
-        assert!(generated.html_card_path.exists());
+            let generated = write_recovery_files(&out, &vault_name, &share_paths).unwrap();
+            assert!(generated.manifest_path.exists());
+            assert!(generated.html_card_path.exists());
 
-        let json_text = fs::read_to_string(&generated.manifest_path).unwrap();
-        let html_text = fs::read_to_string(&generated.html_card_path).unwrap();
+            let json_text = fs::read_to_string(&generated.manifest_path).unwrap();
+            let html_text = fs::read_to_string(&generated.html_card_path).unwrap();
 
-        assert!(json_text.contains("\"vault_name\": \"TestVault\""));
-        assert!(json_text.contains("\"threshold\": 2"));
-        assert!(json_text.contains("\"total_shares\": 3"));
-        assert!(json_text.contains("TestVault.part1.ombracrx"));
-        assert!(!json_text.contains("Confidential_Source_Dir_Name"));
-        assert!(!html_text.contains("Confidential_Source_Dir_Name"));
-        assert!(html_text.contains("Any 2 of 3 Shares"));
+            assert!(json_text.contains(&format!("\"vault_name\": \"{vault_name}\"")));
+            assert!(json_text.contains(&format!("\"cipher_suite\": \"{}\"", suite.code())));
+            assert!(json_text.contains("\"threshold\": 2"));
+            assert!(json_text.contains("\"total_shares\": 3"));
+            assert!(json_text.contains(&format!("{vault_name}.part1.ombracrx")));
+            assert!(!json_text.contains("Confidential_Source_Dir_Name"));
+            assert!(!html_text.contains("Confidential_Source_Dir_Name"));
+            assert!(html_text.contains("Any 2 of 3 Shares"));
+            assert!(html_text.contains(suite.display_name()));
+        }
     }
 
     #[test]
@@ -421,13 +455,13 @@ mod tests {
             .map(|i| out_a.join(format!("A.part{i}.ombracrx")))
             .collect();
         let files_a: Vec<File> = paths_a.iter().map(|p| File::create(p).unwrap()).collect();
-        split_directory(&src, files_a, 2, 2).unwrap();
+        split_directory(&src, files_a, 2, 2, CipherSuite::XChaCha20Poly1305).unwrap();
 
         let paths_b: Vec<PathBuf> = (1..=2)
             .map(|i| out_b.join(format!("B.part{i}.ombracrx")))
             .collect();
         let files_b: Vec<File> = paths_b.iter().map(|p| File::create(p).unwrap()).collect();
-        split_directory(&src, files_b, 2, 2).unwrap();
+        split_directory(&src, files_b, 2, 2, CipherSuite::Aes256GcmSiv).unwrap();
 
         // Mixing Share #1 from Vault A and Share #2 from Vault B must fail
         let mixed = vec![paths_a[0].clone(), paths_b[1].clone()];

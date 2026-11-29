@@ -5,8 +5,8 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use crate::archive::stream_directory_to_memory;
-use crate::crypto::encrypt_pipeline;
-use crate::format::{ShareHeader, FORMAT_VERSION, MAGIC_BYTES};
+use crate::crypto::{encrypt_pipeline, CHUNK_SIZE};
+use crate::format::{CipherSuite, ShareHeader, FORMAT_VERSION, MAGIC_BYTES};
 use crate::shares::split_key;
 
 pub fn split_directory<W: Write>(
@@ -14,6 +14,7 @@ pub fn split_directory<W: Write>(
     mut output_files: Vec<W>,
     threshold: u8,
     total_shares: u8,
+    cipher_suite: CipherSuite,
 ) -> Result<()> {
     if !src_dir.is_dir() {
         return Err(anyhow!("The selected source path is not a directory"));
@@ -29,8 +30,8 @@ pub fn split_directory<W: Write>(
         return Err(anyhow!("Number of output files must match total_shares"));
     }
 
-    let mut master_key = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *master_key);
+    let mut master_key = Zeroizing::new(vec![0u8; cipher_suite.master_key_len()]);
+    OsRng.fill_bytes(&mut master_key);
 
     let mut bundle_id = [0u8; 16];
     OsRng.fill_bytes(&mut bundle_id);
@@ -38,7 +39,7 @@ pub fn split_directory<W: Write>(
     let mut base_nonce_prefix = [0u8; 16];
     OsRng.fill_bytes(&mut base_nonce_prefix);
 
-    let key_shares = split_key(&*master_key, threshold, total_shares)?;
+    let key_shares = split_key(&master_key, threshold, total_shares)?;
 
     for (index, file) in output_files.iter_mut().enumerate() {
         let share_index = u8::try_from(index + 1)
@@ -47,6 +48,7 @@ pub fn split_directory<W: Write>(
         let mut header = ShareHeader {
             magic: *MAGIC_BYTES,
             version: FORMAT_VERSION,
+            cipher_suite,
             bundle_id,
             total_shares,
             threshold,
@@ -56,18 +58,19 @@ pub fn split_directory<W: Write>(
             header_auth: [0u8; 32],
         };
 
-        // Each share authenticates its own metadata and Shamir fragment.
-        header.sign(&*master_key)?;
+        // Each share authenticates its own metadata, cipher suite, and Shamir fragment.
+        header.sign(&master_key)?;
         header.write_to(&mut *file)?;
     }
 
     // Bounded-memory TAR streaming. No plaintext TAR file is created.
-    let receiver = stream_directory_to_memory(src_dir, 1024 * 1024);
+    let receiver = stream_directory_to_memory(src_dir, CHUNK_SIZE);
 
     encrypt_pipeline(
         receiver,
         output_files,
-        &*master_key,
+        cipher_suite,
+        &master_key,
         bundle_id,
         base_nonce_prefix,
     )

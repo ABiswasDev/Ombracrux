@@ -1,6 +1,6 @@
 use ombracrux_core::archive::stream_directory_to_memory;
 use ombracrux_core::crypto::encrypt_pipeline;
-use ombracrux_core::format::ShareHeader;
+use ombracrux_core::format::{CipherSuite, ShareHeader};
 use ombracrux_core::restore::restore_pipeline;
 use ombracrux_core::shares::reconstruct_key;
 use ombracrux_core::split::split_directory;
@@ -9,6 +9,12 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
+
+const ALL_SUITES: [CipherSuite; 3] = [
+    CipherSuite::XChaCha20Poly1305,
+    CipherSuite::Aes256GcmSiv,
+    CipherSuite::CascadedXChaChaAes256GcmSiv,
+];
 
 fn create_sample_directory(root: &Path) -> PathBuf {
     let source = root.join("source");
@@ -26,10 +32,10 @@ struct TestVault {
     shares: Vec<Vec<u8>>,
     headers: Vec<ShareHeader>,
     header_lengths: Vec<usize>,
-    master_key: [u8; 32],
+    master_key: Vec<u8>,
 }
 
-fn create_test_vault(source: &Path) -> TestVault {
+fn create_test_vault(source: &Path, suite: CipherSuite) -> TestVault {
     let mut share_one = Vec::new();
     let mut share_two = Vec::new();
     let mut share_three = Vec::new();
@@ -39,6 +45,7 @@ fn create_test_vault(source: &Path) -> TestVault {
         vec![&mut share_one, &mut share_two, &mut share_three],
         2,
         3,
+        suite,
     )
     .unwrap();
 
@@ -50,6 +57,7 @@ fn create_test_vault(source: &Path) -> TestVault {
     for bytes in &shares {
         let mut cursor = Cursor::new(bytes.as_slice());
         let header = ShareHeader::read_from(&mut cursor).unwrap();
+        assert_eq!(header.cipher_suite, suite);
 
         header_lengths.push(cursor.position() as usize);
         headers.push(header);
@@ -60,7 +68,12 @@ fn create_test_vault(source: &Path) -> TestVault {
         .map(|header| header.ssss_share_data.clone())
         .collect();
 
-    let master_key = reconstruct_key(&share_fragments, headers[0].threshold).unwrap();
+    let master_key = reconstruct_key(
+        &share_fragments,
+        headers[0].threshold,
+        suite.master_key_len(),
+    )
+    .unwrap();
 
     for header in &headers {
         header.verify_auth(&master_key).unwrap();
@@ -70,7 +83,7 @@ fn create_test_vault(source: &Path) -> TestVault {
         shares,
         headers,
         header_lengths,
-        master_key: *master_key,
+        master_key: master_key.to_vec(),
     }
 }
 
@@ -84,6 +97,7 @@ fn restore_share(
 
     restore_pipeline(
         Cursor::new(payload),
+        header.cipher_suite,
         &vault.master_key,
         header.bundle_id,
         header.base_nonce_prefix,
@@ -110,117 +124,127 @@ fn only_restored_directory(root: &Path) -> PathBuf {
 
 #[test]
 fn streaming_split_and_restore_preserves_directory_contents() {
-    let temp = tempdir().unwrap();
-    let source = create_sample_directory(temp.path());
-    let output_root = temp.path().join("restored-output");
+    for suite in ALL_SUITES {
+        let temp = tempdir().unwrap();
+        let source = create_sample_directory(temp.path());
+        let output_root = temp.path().join("restored-output");
 
-    fs::create_dir(&output_root).unwrap();
+        fs::create_dir(&output_root).unwrap();
 
-    let vault = create_test_vault(&source);
+        let vault = create_test_vault(&source, suite);
 
-    let payload = vault.shares[0][vault.header_lengths[0]..].to_vec();
+        let payload = vault.shares[0][vault.header_lengths[0]..].to_vec();
 
-    restore_share(&vault, 0, payload, &output_root).unwrap();
+        restore_share(&vault, 0, payload, &output_root).unwrap();
 
-    let restored = only_restored_directory(&output_root);
+        let restored = only_restored_directory(&output_root);
 
-    assert_eq!(
-        fs::read(restored.join("hello.txt")).unwrap(),
-        b"Ombracrux streaming test"
-    );
+        assert_eq!(
+            fs::read(restored.join("hello.txt")).unwrap(),
+            b"Ombracrux streaming test"
+        );
 
-    assert_eq!(
-        fs::read(restored.join("nested").join("data.bin")).unwrap(),
-        [0, 1, 2, 3, 255]
-    );
+        assert_eq!(
+            fs::read(restored.join("nested").join("data.bin")).unwrap(),
+            [0, 1, 2, 3, 255]
+        );
 
-    assert_eq!(fs::read(restored.join("empty.dat")).unwrap(), b"");
+        assert_eq!(fs::read(restored.join("empty.dat")).unwrap(), b"");
+    }
 }
 
 #[test]
 fn modified_share_header_is_rejected() {
-    let temp = tempdir().unwrap();
-    let source = create_sample_directory(temp.path());
-    let vault = create_test_vault(&source);
+    for suite in ALL_SUITES {
+        let temp = tempdir().unwrap();
+        let source = create_sample_directory(temp.path());
+        let vault = create_test_vault(&source, suite);
 
-    let mut modified = vault.headers[0].clone();
+        let mut modified = vault.headers[0].clone();
+        modified.share_index = 3;
 
-    modified.share_index = 3;
-
-    assert!(modified.verify_auth(&vault.master_key).is_err());
+        assert!(modified.verify_auth(&vault.master_key).is_err());
+    }
 }
 
 #[test]
 fn corrupted_ciphertext_is_rejected_and_staging_is_cleaned() {
-    let temp = tempdir().unwrap();
-    let source = create_sample_directory(temp.path());
-    let output_root = temp.path().join("restore-output");
+    for suite in ALL_SUITES {
+        let temp = tempdir().unwrap();
+        let source = create_sample_directory(temp.path());
+        let output_root = temp.path().join("restore-output");
 
-    fs::create_dir(&output_root).unwrap();
+        fs::create_dir(&output_root).unwrap();
 
-    let vault = create_test_vault(&source);
-    let offset = vault.header_lengths[0];
+        let vault = create_test_vault(&source, suite);
+        let offset = vault.header_lengths[0];
 
-    let mut corrupted = vault.shares[0][offset..].to_vec();
+        let mut corrupted = vault.shares[0][offset..].to_vec();
 
-    // The first frame has a 4-byte length prefix. Flip a ciphertext byte.
-    assert!(corrupted.len() > 5 + 16);
-    corrupted[5] ^= 0x80;
+        // The first frame has a 4-byte length prefix. Flip a ciphertext byte.
+        assert!(corrupted.len() > 5 + suite.tag_overhead());
+        corrupted[5] ^= 0x80;
 
-    assert!(restore_share(&vault, 0, corrupted, &output_root).is_err());
+        assert!(restore_share(&vault, 0, corrupted, &output_root).is_err());
 
-    assert_eq!(
-        fs::read_dir(&output_root).unwrap().count(),
-        0,
-        "Failed restoration must not publish a recovered directory"
-    );
+        assert_eq!(
+            fs::read_dir(&output_root).unwrap().count(),
+            0,
+            "Failed restoration must not publish a recovered directory"
+        );
+    }
 }
 
 #[test]
 fn missing_final_record_is_rejected() {
-    let temp = tempdir().unwrap();
-    let source = create_sample_directory(temp.path());
-    let output_root = temp.path().join("restore-output");
+    for suite in ALL_SUITES {
+        let temp = tempdir().unwrap();
+        let source = create_sample_directory(temp.path());
+        let output_root = temp.path().join("restore-output");
 
-    fs::create_dir(&output_root).unwrap();
+        fs::create_dir(&output_root).unwrap();
 
-    let vault = create_test_vault(&source);
-    let offset = vault.header_lengths[0];
+        let vault = create_test_vault(&source, suite);
+        let offset = vault.header_lengths[0];
 
-    let mut truncated = vault.shares[0][offset..].to_vec();
+        let mut truncated = vault.shares[0][offset..].to_vec();
 
-    // Final frame = 4-byte length prefix + 16-byte authentication tag.
-    assert!(truncated.len() > 20);
-    truncated.truncate(truncated.len() - 20);
+        // Final frame = 4-byte length prefix + tag_overhead.
+        let final_frame_len = 4 + suite.tag_overhead();
+        assert!(truncated.len() > final_frame_len);
+        truncated.truncate(truncated.len() - final_frame_len);
 
-    assert!(restore_share(&vault, 0, truncated, &output_root).is_err());
+        assert!(restore_share(&vault, 0, truncated, &output_root).is_err());
 
-    assert_eq!(
-        fs::read_dir(&output_root).unwrap().count(),
-        0,
-        "Truncated streams must not publish a recovered directory"
-    );
+        assert_eq!(
+            fs::read_dir(&output_root).unwrap().count(),
+            0,
+            "Truncated streams must not publish a recovered directory"
+        );
+    }
 }
 
 #[test]
 fn incomplete_final_authentication_tag_is_rejected() {
-    let temp = tempdir().unwrap();
-    let source = create_sample_directory(temp.path());
-    let output_root = temp.path().join("restore-output");
+    for suite in ALL_SUITES {
+        let temp = tempdir().unwrap();
+        let source = create_sample_directory(temp.path());
+        let output_root = temp.path().join("restore-output");
 
-    fs::create_dir(&output_root).unwrap();
+        fs::create_dir(&output_root).unwrap();
 
-    let vault = create_test_vault(&source);
-    let offset = vault.header_lengths[0];
+        let vault = create_test_vault(&source, suite);
+        let offset = vault.header_lengths[0];
 
-    let mut truncated = vault.shares[0][offset..].to_vec();
+        let mut truncated = vault.shares[0][offset..].to_vec();
 
-    // Simulate interruption during the final record.
-    truncated.pop();
+        // Simulate interruption during the final record.
+        truncated.pop();
 
-    assert!(restore_share(&vault, 0, truncated, &output_root).is_err());
+        assert!(restore_share(&vault, 0, truncated, &output_root).is_err());
 
-    assert_eq!(fs::read_dir(&output_root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&output_root).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -233,7 +257,14 @@ fn archive_errors_do_not_become_successful_encryption() {
     let mut output = Vec::<u8>::new();
     let key = [9u8; 32];
 
-    let result = encrypt_pipeline(receiver, vec![&mut output], &key, [1u8; 16], [2u8; 16]);
+    let result = encrypt_pipeline(
+        receiver,
+        vec![&mut output],
+        CipherSuite::XChaCha20Poly1305,
+        &key,
+        [1u8; 16],
+        [2u8; 16],
+    );
 
     assert!(result.is_err());
     assert!(
@@ -244,19 +275,21 @@ fn archive_errors_do_not_become_successful_encryption() {
 
 #[test]
 fn extra_bytes_after_final_record_are_rejected() {
-    let temp = tempdir().unwrap();
-    let source = create_sample_directory(temp.path());
-    let output_root = temp.path().join("restore-output");
+    for suite in ALL_SUITES {
+        let temp = tempdir().unwrap();
+        let source = create_sample_directory(temp.path());
+        let output_root = temp.path().join("restore-output");
 
-    fs::create_dir(&output_root).unwrap();
+        fs::create_dir(&output_root).unwrap();
 
-    let vault = create_test_vault(&source);
-    let offset = vault.header_lengths[0];
+        let vault = create_test_vault(&source, suite);
+        let offset = vault.header_lengths[0];
 
-    let mut payload = vault.shares[0][offset..].to_vec();
-    payload.push(0xAA);
+        let mut payload = vault.shares[0][offset..].to_vec();
+        payload.push(0xAA);
 
-    assert!(restore_share(&vault, 0, payload, &output_root).is_err());
+        assert!(restore_share(&vault, 0, payload, &output_root).is_err());
 
-    assert_eq!(fs::read_dir(&output_root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&output_root).unwrap().count(), 0);
+    }
 }

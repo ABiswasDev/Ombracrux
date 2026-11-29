@@ -1,12 +1,8 @@
+use crate::crypto::CHUNK_SIZE;
+use crate::format::CipherSuite;
 use anyhow::{anyhow, Result};
 use std::fs;
 use std::path::Path;
-
-/// Fixed per-share header size:
-/// 8 (magic) + 2 (version u16) + 16 (bundle_id) + 1 (total_shares) + 1 (threshold)
-/// + 1 (share_index) + 16 (base_nonce_prefix) + 2 (share_len u16) + 33 (Shamir share)
-/// + 32 (HMAC-SHA256 header_auth) = 112 bytes.
-pub const SHARE_HEADER_BYTES: u64 = 112;
 
 /// TAR uses 512-byte blocks for headers and file payload alignment.
 pub const TAR_BLOCK_BYTES: u64 = 512;
@@ -14,11 +10,18 @@ pub const TAR_BLOCK_BYTES: u64 = 512;
 /// TAR archives terminate with two 512-byte zero blocks (1024 bytes).
 pub const TAR_EOF_BYTES: u64 = 1024;
 
-/// Maximum plaintext chunk size fed into the XChaCha20-Poly1305 stream pipeline (1 MiB).
-pub const STREAM_CHUNK_SIZE: u64 = 1024 * 1024;
+/// Maximum plaintext chunk size fed into the AEAD stream pipeline (1 MiB).
+pub const STREAM_CHUNK_SIZE: u64 = CHUNK_SIZE as u64;
 
-/// Per-chunk encryption framing overhead (4-byte length prefix + 16-byte Poly1305 tag).
-pub const CHUNK_FRAMING_OVERHEAD: u64 = 20;
+/// Exact serialized v5 ShareHeader byte length for a given cipher suite.
+pub const fn share_header_bytes(cipher_suite: CipherSuite) -> u64 {
+    cipher_suite.serialized_header_len() as u64
+}
+
+/// Per-chunk encryption framing overhead (4-byte length prefix + AEAD tag bytes).
+pub const fn chunk_framing_overhead(cipher_suite: CipherSuite) -> u64 {
+    4 + cipher_suite.tag_overhead() as u64
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceScan {
@@ -35,6 +38,7 @@ pub struct PreflightReport {
     pub source_bytes: u64,
     pub total_tar_bytes: u64,
     pub shares_to_create: u8,
+    pub cipher_suite: CipherSuite,
     pub estimated_share_bytes: u64,
     pub estimated_total_output_bytes: u64,
 }
@@ -188,7 +192,11 @@ pub fn scan_source_directory(source_dir: &Path) -> Result<SourceScan> {
 
 /// Computes per-share and total output byte estimates from an existing `SourceScan`
 /// without performing any additional filesystem I/O.
-pub fn estimate_from_scan(scan: &SourceScan, total_shares: u8) -> Result<PreflightReport> {
+pub fn estimate_from_scan(
+    scan: &SourceScan,
+    total_shares: u8,
+    cipher_suite: CipherSuite,
+) -> Result<PreflightReport> {
     if total_shares == 0 {
         return Err(anyhow!("Total shares must be at least 1"));
     }
@@ -196,10 +204,10 @@ pub fn estimate_from_scan(scan: &SourceScan, total_shares: u8) -> Result<Preflig
     let data_chunks = scan.total_tar_bytes.div_ceil(STREAM_CHUNK_SIZE).max(1);
     // Include framing for all data chunks plus the final authenticated EOF frame.
     let framing_bytes = (data_chunks + 1)
-        .checked_mul(CHUNK_FRAMING_OVERHEAD)
+        .checked_mul(chunk_framing_overhead(cipher_suite))
         .ok_or_else(|| anyhow!("Framing estimation overflow"))?;
 
-    let estimated_share_bytes = SHARE_HEADER_BYTES
+    let estimated_share_bytes = share_header_bytes(cipher_suite)
         .checked_add(scan.total_tar_bytes)
         .and_then(|v| v.checked_add(framing_bytes))
         .ok_or_else(|| anyhow!("Estimated share size overflow"))?;
@@ -215,6 +223,7 @@ pub fn estimate_from_scan(scan: &SourceScan, total_shares: u8) -> Result<Preflig
         source_bytes: scan.source_bytes,
         total_tar_bytes: scan.total_tar_bytes,
         shares_to_create: total_shares,
+        cipher_suite,
         estimated_share_bytes,
         estimated_total_output_bytes,
     })
@@ -222,13 +231,17 @@ pub fn estimate_from_scan(scan: &SourceScan, total_shares: u8) -> Result<Preflig
 
 /// Scans a source directory without following symlinks and estimates the resulting
 /// encrypted share size and total multi-share storage consumption.
-pub fn scan_preflight(source_dir: &Path, total_shares: u8) -> Result<PreflightReport> {
+pub fn scan_preflight(
+    source_dir: &Path,
+    total_shares: u8,
+    cipher_suite: CipherSuite,
+) -> Result<PreflightReport> {
     if total_shares == 0 {
         return Err(anyhow!("Total shares must be at least 1"));
     }
 
     let scan = scan_source_directory(source_dir)?;
-    estimate_from_scan(&scan, total_shares)
+    estimate_from_scan(&scan, total_shares, cipher_suite)
 }
 
 #[cfg(test)]
@@ -236,6 +249,12 @@ mod tests {
     use super::*;
     use crate::split::split_directory;
     use tempfile::tempdir;
+
+    const ALL_SUITES: [CipherSuite; 3] = [
+        CipherSuite::XChaCha20Poly1305,
+        CipherSuite::Aes256GcmSiv,
+        CipherSuite::CascadedXChaChaAes256GcmSiv,
+    ];
 
     #[test]
     fn preflight_counts_files_and_matches_actual_generated_share_size() {
@@ -245,32 +264,35 @@ mod tests {
         fs::write(sub.join("a.txt"), vec![b'x'; 1000]).unwrap();
         fs::write(temp.path().join("b.txt"), vec![b'y'; 2500]).unwrap();
 
-        let report = scan_preflight(temp.path(), 3).unwrap();
+        for suite in ALL_SUITES {
+            let report = scan_preflight(temp.path(), 3, suite).unwrap();
 
-        assert_eq!(report.files_scanned, 2);
-        assert_eq!(report.dirs_scanned, 1);
-        assert_eq!(report.source_bytes, 3500);
-        assert_eq!(report.shares_to_create, 3);
+            assert_eq!(report.files_scanned, 2);
+            assert_eq!(report.dirs_scanned, 1);
+            assert_eq!(report.source_bytes, 3500);
+            assert_eq!(report.shares_to_create, 3);
+            assert_eq!(report.cipher_suite, suite);
 
-        let mut buffers: Vec<Vec<u8>> = (0..3).map(|_| Vec::new()).collect();
-        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+            let mut buffers: Vec<Vec<u8>> = (0..3).map(|_| Vec::new()).collect();
+            let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
 
-        split_directory(temp.path(), writers, 2, 3).unwrap();
+            split_directory(temp.path(), writers, 2, 3, suite).unwrap();
 
-        for buf in &buffers {
-            assert_eq!(report.estimated_share_bytes, buf.len() as u64);
+            for buf in &buffers {
+                assert_eq!(report.estimated_share_bytes, buf.len() as u64);
+            }
+
+            assert_eq!(
+                report.estimated_total_output_bytes,
+                report.estimated_share_bytes * 3
+            );
         }
-
-        assert_eq!(
-            report.estimated_total_output_bytes,
-            report.estimated_share_bytes * 3
-        );
     }
 
     #[test]
     fn preflight_rejects_zero_shares() {
         let temp = tempdir().unwrap();
-        assert!(scan_preflight(temp.path(), 0).is_err());
+        assert!(scan_preflight(temp.path(), 0, CipherSuite::XChaCha20Poly1305).is_err());
     }
 
     #[test]
@@ -296,15 +318,17 @@ mod tests {
         fs::create_dir_all(&long_dir).unwrap();
         fs::write(long_dir.join("deep_payload.bin"), vec![b'z'; 4096]).unwrap();
 
-        let report = scan_preflight(temp.path(), 2).unwrap();
+        for suite in ALL_SUITES {
+            let report = scan_preflight(temp.path(), 2, suite).unwrap();
 
-        let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
-        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+            let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
+            let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
 
-        split_directory(temp.path(), writers, 2, 2).unwrap();
+            split_directory(temp.path(), writers, 2, 2, suite).unwrap();
 
-        for buf in &buffers {
-            assert_eq!(report.estimated_share_bytes, buf.len() as u64);
+            for buf in &buffers {
+                assert_eq!(report.estimated_share_bytes, buf.len() as u64);
+            }
         }
     }
 }

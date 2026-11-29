@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Result as IoResult, Write};
+use std::io::{BufReader, BufWriter, Read, Result as IoResult, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -8,13 +8,16 @@ use fs2::available_space;
 use tauri::{AppHandle, Emitter};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
-use ombracrux_core::format::ShareHeader;
+use ombracrux_core::crypto::CHUNK_SIZE;
+use ombracrux_core::format::{CipherSuite, ShareHeader};
 use ombracrux_core::manifest::write_recovery_files;
 use ombracrux_core::preflight::{PreflightReport, scan_preflight};
 use ombracrux_core::restore::restore_pipeline_classified;
 use ombracrux_core::shares::{Zeroizing, reconstruct_key};
 use ombracrux_core::split::split_directory;
 use ombracrux_core::verify::verify_payload_stream;
+
+const IO_BUFFER_BYTES: usize = CHUNK_SIZE + 64;
 
 #[derive(Clone, serde::Serialize)]
 struct ProgressPayload {
@@ -29,6 +32,8 @@ struct PreflightPayload {
     source_bytes: u64,
     total_tar_bytes: u64,
     shares_to_create: u8,
+    cipher_suite: String,
+    cipher_suite_name: String,
     estimated_share_bytes: u64,
     estimated_total_output_bytes: u64,
     available_output_bytes: Option<u64>,
@@ -40,10 +45,33 @@ struct ShareInspectionPayload {
     selected_count: usize,
     threshold: u8,
     total_shares: u8,
+    cipher_suite: String,
+    cipher_suite_name: String,
     share_indices: Vec<u8>,
     single_share_bytes: u64,
     total_verify_read_bytes: u64,
     meets_threshold: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct HygieneArtifact {
+    name: String,
+    kind: String,
+    size_bytes: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct HygieneScanPayload {
+    target_dir: String,
+    artifacts: Vec<HygieneArtifact>,
+    total_bytes: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct HygieneCleanPayload {
+    removed_count: usize,
+    reclaimed_bytes: u64,
+    skipped_count: usize,
 }
 
 /// Uses symlink_metadata so broken symlinks also count as existing paths.
@@ -70,12 +98,200 @@ fn reject_symlink_ancestors(input_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_partial_share_name(name: &str) -> bool {
+    name.starts_with(".ombracrux-") && name.ends_with(".partial")
+}
+
+fn is_restore_staging_name(name: &str) -> bool {
+    name.starts_with(".ombracrx-restore-") && name.ends_with(".tmp")
+}
+
+fn measure_dir_no_symlinks(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            total = total.saturating_add(measure_dir_no_symlinks(&entry.path()));
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+
+    total
+}
+
+fn remove_dir_no_symlinks(dir: &Path) -> IoResult<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to traverse non-directory or symlink during hygiene cleanup",
+        ));
+    }
+
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() || ft.is_file() {
+            fs::remove_file(&path)?;
+        } else if ft.is_dir() {
+            remove_dir_no_symlinks(&path)?;
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    fs::remove_dir(dir)
+}
+
+fn scan_hygiene_dir(target_dir: &Path) -> Result<HygieneScanPayload, String> {
+    let root_meta = fs::symlink_metadata(target_dir)
+        .map_err(|error| format!("Cannot inspect target folder: {error}"))?;
+    if root_meta.file_type().is_symlink() {
+        return Err("Symlinked folders are not supported for hygiene scanning.".to_string());
+    }
+    if !root_meta.is_dir() {
+        return Err("Selected hygiene target must be an existing directory.".to_string());
+    }
+
+    let entries =
+        fs::read_dir(target_dir).map_err(|error| format!("Cannot read target folder: {error}"))?;
+
+    let mut artifacts = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+
+        if ft.is_file() && is_partial_share_name(&name) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            total_bytes = total_bytes.saturating_add(size);
+            artifacts.push(HygieneArtifact {
+                name,
+                kind: "partial_share".to_string(),
+                size_bytes: size,
+            });
+        } else if ft.is_dir() && is_restore_staging_name(&name) {
+            let size = measure_dir_no_symlinks(&path);
+            total_bytes = total_bytes.saturating_add(size);
+            artifacts.push(HygieneArtifact {
+                name,
+                kind: "restore_staging".to_string(),
+                size_bytes: size,
+            });
+        }
+    }
+
+    artifacts.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(HygieneScanPayload {
+        target_dir: target_dir.to_string_lossy().into_owned(),
+        artifacts,
+        total_bytes,
+    })
+}
+
+fn clean_hygiene_dir(target_dir: &Path) -> Result<HygieneCleanPayload, String> {
+    let root_meta = fs::symlink_metadata(target_dir)
+        .map_err(|error| format!("Cannot inspect target folder: {error}"))?;
+    if root_meta.file_type().is_symlink() {
+        return Err("Symlinked folders are not supported for hygiene cleanup.".to_string());
+    }
+    if !root_meta.is_dir() {
+        return Err("Selected hygiene target must be an existing directory.".to_string());
+    }
+
+    let entries =
+        fs::read_dir(target_dir).map_err(|error| format!("Cannot read target folder: {error}"))?;
+
+    let mut removed_count = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let mut skipped_count = 0usize;
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        let is_partial = is_partial_share_name(&name);
+        let is_staging = is_restore_staging_name(&name);
+        if !is_partial && !is_staging {
+            continue;
+        }
+
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            skipped_count += 1;
+            continue;
+        };
+
+        if meta.file_type().is_symlink() {
+            skipped_count += 1;
+            continue;
+        }
+
+        if is_partial && meta.file_type().is_file() {
+            let size = meta.len();
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    removed_count += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(size);
+                }
+                Err(_) => skipped_count += 1,
+            }
+        } else if is_staging && meta.is_dir() {
+            let size = measure_dir_no_symlinks(&path);
+            match remove_dir_no_symlinks(&path) {
+                Ok(()) => {
+                    removed_count += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(size);
+                }
+                Err(_) => skipped_count += 1,
+            }
+        } else {
+            skipped_count += 1;
+        }
+    }
+
+    Ok(HygieneCleanPayload {
+        removed_count,
+        reclaimed_bytes,
+        skipped_count,
+    })
+}
+
 /// Canonicalize both directories, reject output inside the source tree,
 /// and perform a single unified preflight scan via `ombracrux_core::preflight`.
 fn validate_split_paths(
     input_dir: &str,
     output_dir: &str,
     total_shares: u8,
+    cipher_suite: CipherSuite,
 ) -> Result<(PathBuf, PathBuf, PreflightReport), String> {
     let raw_source = Path::new(input_dir);
     reject_symlink_ancestors(raw_source)?;
@@ -102,7 +318,8 @@ fn validate_split_paths(
         );
     }
 
-    let report = scan_preflight(&source_path, total_shares).map_err(|error| error.to_string())?;
+    let report =
+        scan_preflight(&source_path, total_shares, cipher_suite).map_err(|e| e.to_string())?;
 
     Ok((source_path, output_path, report))
 }
@@ -129,6 +346,20 @@ fn query_available_space(output_dir: &Option<String>) -> Option<u64> {
 }
 
 #[tauri::command]
+async fn scan_hygiene(target_dir: String) -> Result<HygieneScanPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_hygiene_dir(Path::new(&target_dir)))
+        .await
+        .map_err(|error| format!("Hygiene scan task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn clean_hygiene(target_dir: String) -> Result<HygieneCleanPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || clean_hygiene_dir(Path::new(&target_dir)))
+        .await
+        .map_err(|error| format!("Hygiene cleanup task failed: {error}"))?
+}
+
+#[tauri::command]
 async fn check_output_space(output_dir: String) -> Result<Option<u64>, String> {
     tauri::async_runtime::spawn_blocking(move || Ok(query_available_space(&Some(output_dir))))
         .await
@@ -140,10 +371,18 @@ async fn preview_split(
     input_dir: String,
     output_dir: Option<String>,
     total_shares: u8,
+    cipher_suite: Option<String>,
 ) -> Result<PreflightPayload, String> {
     if total_shares < 2 {
         return Err("Total shares must be between 2 and 255.".to_string());
     }
+
+    let suite = match cipher_suite.as_deref() {
+        Some(code) if !code.trim().is_empty() => {
+            CipherSuite::from_code(code).map_err(|error| error.to_string())?
+        }
+        _ => CipherSuite::default(),
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         let raw_source = Path::new(&input_dir);
@@ -153,7 +392,7 @@ async fn preview_split(
             .map_err(|error| format!("Cannot resolve source directory: {error}"))?;
 
         let report =
-            scan_preflight(&source_path, total_shares).map_err(|error| error.to_string())?;
+            scan_preflight(&source_path, total_shares, suite).map_err(|error| error.to_string())?;
 
         let available_output_bytes = query_available_space(&output_dir);
 
@@ -167,6 +406,8 @@ async fn preview_split(
             source_bytes: report.source_bytes,
             total_tar_bytes: report.total_tar_bytes,
             shares_to_create: report.shares_to_create,
+            cipher_suite: report.cipher_suite.code().to_string(),
+            cipher_suite_name: report.cipher_suite.display_name().to_string(),
             estimated_share_bytes: report.estimated_share_bytes,
             estimated_total_output_bytes: report.estimated_total_output_bytes,
             available_output_bytes,
@@ -186,6 +427,7 @@ async fn inspect_shares(share_paths: Vec<String>) -> Result<ShareInspectionPaylo
     tauri::async_runtime::spawn_blocking(move || {
         let mut bundle_id = [0u8; 16];
         let mut base_nonce_prefix = [0u8; 16];
+        let mut cipher_suite = CipherSuite::default();
         let mut threshold = 0u8;
         let mut total_shares = 0u8;
         let mut seen_indices = HashSet::new();
@@ -221,9 +463,11 @@ async fn inspect_shares(share_paths: Vec<String>) -> Result<ShareInspectionPaylo
             if idx == 0 {
                 bundle_id = header.bundle_id;
                 base_nonce_prefix = header.base_nonce_prefix;
+                cipher_suite = header.cipher_suite;
                 threshold = header.threshold;
                 total_shares = header.total_shares;
             } else if header.bundle_id != bundle_id
+                || header.cipher_suite != cipher_suite
                 || header.threshold != threshold
                 || header.total_shares != total_shares
                 || header.base_nonce_prefix != base_nonce_prefix
@@ -243,6 +487,8 @@ async fn inspect_shares(share_paths: Vec<String>) -> Result<ShareInspectionPaylo
             selected_count: share_paths.len(),
             threshold,
             total_shares,
+            cipher_suite: cipher_suite.code().to_string(),
+            cipher_suite_name: cipher_suite.display_name().to_string(),
             share_indices,
             single_share_bytes,
             total_verify_read_bytes,
@@ -386,7 +632,7 @@ impl Drop for ShareOutputTransaction {
 }
 
 struct ProgressWriter<'a> {
-    inner: File,
+    inner: BufWriter<File>,
     app: Option<&'a AppHandle>,
     total_bytes: u64,
     bytes_written: u64,
@@ -416,7 +662,7 @@ impl Write for ProgressWriter<'_> {
 
     fn flush(&mut self) -> IoResult<()> {
         self.inner.flush()?;
-        self.inner.sync_all()
+        self.inner.get_ref().sync_all()
     }
 }
 
@@ -497,11 +743,13 @@ fn emit_progress(
 /// Attempts payload restoration across all authenticated shares in order,
 /// failing over to the next share ONLY when a share's payload/archive stream
 /// is corrupted or unreadable, and aborting immediately on destination errors.
+#[allow(clippy::too_many_arguments)]
 fn restore_with_failover(
     app: Option<&AppHandle>,
     share_paths: &[String],
     headers: &[ShareHeader],
-    master_key: &[u8; 32],
+    cipher_suite: CipherSuite,
+    master_key: &[u8],
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     target_dest: &Path,
@@ -550,12 +798,27 @@ fn restore_with_failover(
             }
         };
 
-        if let Err(error) = ShareHeader::read_from(&mut file) {
-            failure_reasons.push(format!(
-                "Share #{}: invalid header on reopen ({error})",
-                header.share_index
-            ));
-            continue;
+        match ShareHeader::read_from(&mut file) {
+            Ok(reopened) => {
+                if reopened.bundle_id != bundle_id
+                    || reopened.cipher_suite != cipher_suite
+                    || reopened.base_nonce_prefix != base_nonce_prefix
+                    || reopened.share_index != header.share_index
+                {
+                    failure_reasons.push(format!(
+                        "Share #{}: share header changed on reopen",
+                        header.share_index
+                    ));
+                    continue;
+                }
+            }
+            Err(error) => {
+                failure_reasons.push(format!(
+                    "Share #{}: invalid header on reopen ({error})",
+                    header.share_index
+                ));
+                continue;
+            }
         }
 
         let progress_reader = ProgressReader {
@@ -567,9 +830,11 @@ fn restore_with_failover(
             last_emit: Instant::now(),
             event_name: "restore-progress",
         };
+        let buffered_reader = BufReader::with_capacity(IO_BUFFER_BYTES, progress_reader);
 
         match restore_pipeline_classified(
-            progress_reader,
+            buffered_reader,
+            cipher_suite,
             master_key,
             bundle_id,
             base_nonce_prefix,
@@ -595,6 +860,7 @@ fn restore_with_failover(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn split_action(
     app: AppHandle,
     input_dir: String,
@@ -602,6 +868,7 @@ async fn split_action(
     output_dir: String,
     threshold: u8,
     total_shares: u8,
+    cipher_suite: String,
     export_manifest: bool,
 ) -> Result<String, String> {
     if !valid_vault_name(&vault_name) {
@@ -615,10 +882,12 @@ async fn split_action(
         return Err("Invalid threshold: require 1 <= threshold <= total shares.".to_string());
     }
 
+    let suite = CipherSuite::from_code(&cipher_suite).map_err(|error| error.to_string())?;
+
     tauri::async_runtime::spawn_blocking(move || {
         // Single unified directory scan and path validation.
         let (input_path, output_path, report) =
-            validate_split_paths(&input_dir, &output_dir, total_shares)?;
+            validate_split_paths(&input_dir, &output_dir, total_shares, suite)?;
 
         if let Ok(avail) = available_space(&output_path) {
             if report.estimated_total_output_bytes > avail {
@@ -630,7 +899,10 @@ async fn split_action(
             }
         }
 
-        let _ = app.emit("status-msg", "Generating encrypted shares...");
+        let _ = app.emit(
+            "status-msg",
+            format!("Encrypting shares in parallel ({})...", suite.display_name()),
+        );
 
         let final_paths: Vec<PathBuf> = (1..=total_shares)
             .map(|index| output_path.join(format!("{}.part{}.ombracrx", vault_name, index)))
@@ -671,7 +943,7 @@ async fn split_action(
             let file = transaction.create_partial(&output_path, final_path)?;
 
             output_files.push(ProgressWriter {
-                inner: file,
+                inner: BufWriter::with_capacity(IO_BUFFER_BYTES, file),
                 app: if index == 0 { Some(&app) } else { None },
                 total_bytes: report.estimated_share_bytes,
                 bytes_written: 0,
@@ -681,14 +953,16 @@ async fn split_action(
             });
         }
 
-        split_directory(&input_path, output_files, threshold, total_shares)
+        split_directory(&input_path, output_files, threshold, total_shares, suite)
             .map_err(|error| format!("Encryption failed: {error}"))?;
 
+        let _ = app.emit("status-msg", "Committing finalized shares...");
         transaction.commit()?;
 
         let mut completion_note = format!(
-            "Created {} encrypted shares in {}",
+            "Created {} encrypted shares [{}] in {}",
             total_shares,
+            suite.display_name(),
             output_path.display()
         );
 
@@ -700,8 +974,9 @@ async fn split_action(
             match write_recovery_files(&output_path, &vault_name, &final_paths) {
                 Ok(generated) => {
                     completion_note = format!(
-                        "Created {} shares + {}\nPrintable Card: {}",
+                        "Created {} shares [{}] + {} & {}",
                         total_shares,
+                        suite.display_name(),
                         generated
                             .manifest_path
                             .file_name()
@@ -716,8 +991,9 @@ async fn split_action(
                 }
                 Err(error) => {
                     completion_note = format!(
-                        "Created {} encrypted shares in {}.\nWarning: Optional manifest/recovery card export failed ({error}). Your encrypted shares are intact.",
+                        "Created {} encrypted shares [{}] in {}.\nWarning: Optional manifest/recovery card export failed ({error}). Your encrypted shares are intact.",
                         total_shares,
+                        suite.display_name(),
                         output_path.display()
                     );
                 }
@@ -731,7 +1007,7 @@ async fn split_action(
                 eta_seconds: 0.0,
             },
         );
-        let _ = app.emit("status-msg", "Encryption has been finished.");
+        let _ = app.emit("status-msg", "Completed!");
         Ok(completion_note)
     })
     .await
@@ -745,7 +1021,10 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = app.emit("status-msg", "Reconstructing key & authenticating share headers...");
+        let _ = app.emit(
+            "status-msg",
+            "Reconstructing key & authenticating share headers...",
+        );
 
         let mut key_share_data = Vec::new();
         let mut headers: Vec<ShareHeader> = Vec::new();
@@ -753,6 +1032,7 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
 
         let mut bundle_id = [0u8; 16];
         let mut base_nonce_prefix = [0u8; 16];
+        let mut cipher_suite = CipherSuite::default();
         let mut threshold = 0u8;
         let mut expected_total_shares = 0u8;
         let mut total_bytes_all_shares = 0u64;
@@ -780,9 +1060,11 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
             if index == 0 {
                 bundle_id = header.bundle_id;
                 base_nonce_prefix = header.base_nonce_prefix;
+                cipher_suite = header.cipher_suite;
                 threshold = header.threshold;
                 expected_total_shares = header.total_shares;
             } else if header.bundle_id != bundle_id
+                || header.cipher_suite != cipher_suite
                 || header.threshold != threshold
                 || header.total_shares != expected_total_shares
                 || header.base_nonce_prefix != base_nonce_prefix
@@ -802,8 +1084,12 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
             ));
         }
 
-        let master_key: Zeroizing<[u8; 32]> = reconstruct_key(&key_share_data, threshold)
-            .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
+        let master_key: Zeroizing<Vec<u8>> = reconstruct_key(
+            &key_share_data,
+            threshold,
+            cipher_suite.master_key_len(),
+        )
+        .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
 
         for header in &headers {
             header.verify_auth(&master_key).map_err(|error| {
@@ -823,7 +1109,7 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
             let _ = app.emit(
                 "status-msg",
                 format!(
-                    "Verifying share {} of {} (in-memory AEAD + TAR check)...",
+                    "Verifying share {} of {} in memory (parallel AEAD + TAR audit)...",
                     i + 1,
                     share_paths.len()
                 ),
@@ -834,7 +1120,7 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
             let header = ShareHeader::read_from(&mut file)
                 .map_err(|error| format!("Invalid share header in {path}: {error}"))?;
 
-            let mut reader = ProgressReader {
+            let reader = ProgressReader {
                 inner: file,
                 app: Some(&app),
                 total_bytes: total_bytes_all_shares,
@@ -843,9 +1129,11 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
                 last_emit,
                 event_name: "restore-progress",
             };
+            let mut buffered = BufReader::with_capacity(IO_BUFFER_BYTES, reader);
 
             let report = verify_payload_stream(
-                &mut reader,
+                &mut buffered,
+                cipher_suite,
                 &master_key,
                 bundle_id,
                 base_nonce_prefix,
@@ -857,8 +1145,9 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
                 )
             })?;
 
-            cumulative_bytes_read = reader.bytes_read;
-            last_emit = reader.last_emit;
+            let inner_reader = buffered.into_inner();
+            cumulative_bytes_read = inner_reader.bytes_read;
+            last_emit = inner_reader.last_emit;
             last_report = Some(report);
         }
 
@@ -869,15 +1158,16 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
                 eta_seconds: 0.0,
             },
         );
-        let _ = app.emit("status-msg", "");
+        let _ = app.emit("status-msg", "Verification complete!");
 
         let summary = last_report.ok_or_else(|| "Verification produced no report.".to_string())?;
 
         Ok(format!(
-            "Verified {} of {} shares (Threshold: {}) — 100% Intact.\nArchive contains {} files and {} folders ({} B plaintext across {} authenticated chunks). Zero files written to disk.",
+            "Verified {} of {} shares (Threshold: {}, Cipher: {}): 100% Intact. Archive contains {} files and {} folders ({} B plaintext across {} authenticated chunks). Zero files written to disk.",
             share_paths.len(),
             expected_total_shares,
             threshold,
+            cipher_suite.display_name(),
             summary.files_verified,
             summary.dirs_verified,
             summary.plaintext_bytes_verified,
@@ -899,7 +1189,7 @@ async fn restore_action(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = app.emit("status-msg", "Verifying & Restoring files...");
+        let _ = app.emit("status-msg", "Authenticating headers & decrypting stream...");
 
         let mut key_share_data = Vec::new();
         let mut headers: Vec<ShareHeader> = Vec::new();
@@ -907,6 +1197,7 @@ async fn restore_action(
 
         let mut bundle_id = [0u8; 16];
         let mut base_nonce_prefix = [0u8; 16];
+        let mut cipher_suite = CipherSuite::default();
         let mut threshold = 0u8;
         let mut expected_total_shares = 0u8;
 
@@ -927,9 +1218,11 @@ async fn restore_action(
             if index == 0 {
                 bundle_id = header.bundle_id;
                 base_nonce_prefix = header.base_nonce_prefix;
+                cipher_suite = header.cipher_suite;
                 threshold = header.threshold;
                 expected_total_shares = header.total_shares;
             } else if header.bundle_id != bundle_id
+                || header.cipher_suite != cipher_suite
                 || header.threshold != threshold
                 || header.total_shares != expected_total_shares
                 || header.base_nonce_prefix != base_nonce_prefix
@@ -949,8 +1242,12 @@ async fn restore_action(
             ));
         }
 
-        let master_key: Zeroizing<[u8; 32]> = reconstruct_key(&key_share_data, threshold)
-            .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
+        let master_key: Zeroizing<Vec<u8>> = reconstruct_key(
+            &key_share_data,
+            threshold,
+            cipher_suite.master_key_len(),
+        )
+        .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
 
         for header in &headers {
             header.verify_auth(&master_key).map_err(|error| {
@@ -966,6 +1263,7 @@ async fn restore_action(
             Some(&app),
             &share_paths,
             &headers,
+            cipher_suite,
             &master_key,
             bundle_id,
             base_nonce_prefix,
@@ -979,17 +1277,19 @@ async fn restore_action(
                 eta_seconds: 0.0,
             },
         );
-        let _ = app.emit("status-msg", "");
+        let _ = app.emit("status-msg", "Completed!");
 
         if attempt_idx > 0 {
             Ok(format!(
-                "Success (recovered via Share #{} after earlier share payload error): Files restored to\n{}",
+                "Success [{}] (recovered via Share #{} after earlier share payload error): Files restored to {}",
+                cipher_suite.display_name(),
                 used_share_index,
                 restored_path.display()
             ))
         } else {
             Ok(format!(
-                "Success: Files restored to\n{}",
+                "Success [{}]: Files restored to {}",
+                cipher_suite.display_name(),
                 restored_path.display()
             ))
         }
@@ -1004,6 +1304,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            scan_hygiene,
+            clean_hygiene,
             preview_split,
             check_output_space,
             inspect_shares,
@@ -1021,6 +1323,12 @@ mod tests {
     use std::io::Write;
     use tempfile::tempdir;
 
+    const ALL_SUITES: [CipherSuite; 3] = [
+        CipherSuite::XChaCha20Poly1305,
+        CipherSuite::Aes256GcmSiv,
+        CipherSuite::CascadedXChaChaAes256GcmSiv,
+    ];
+
     #[test]
     fn rejects_output_inside_source_directory() {
         let temp = tempdir().unwrap();
@@ -1029,7 +1337,12 @@ mod tests {
 
         fs::create_dir_all(&output).unwrap();
 
-        let result = validate_split_paths(source.to_str().unwrap(), output.to_str().unwrap(), 3);
+        let result = validate_split_paths(
+            source.to_str().unwrap(),
+            output.to_str().unwrap(),
+            3,
+            CipherSuite::XChaCha20Poly1305,
+        );
 
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("outside the source"));
@@ -1145,141 +1458,209 @@ mod tests {
     }
 
     #[test]
-    fn restore_fails_over_to_next_share_when_first_payload_is_corrupted() {
+    fn hygiene_scan_and_clean_only_removes_ombracrux_temp_artifacts() {
         let temp = tempdir().unwrap();
-        let src = temp.path().join("src");
-        let shares_dir = temp.path().join("shares");
-        let restore_dir = temp.path().join("restored");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&shares_dir).unwrap();
-        fs::create_dir_all(&restore_dir).unwrap();
-        fs::write(src.join("important.txt"), b"resilient threshold data").unwrap();
+        let dir = temp.path();
 
-        let share_paths_buf: Vec<PathBuf> = (1..=2)
-            .map(|i| shares_dir.join(format!("Vault.part{i}.ombracrx")))
-            .collect();
-        let files: Vec<File> = share_paths_buf
-            .iter()
-            .map(|p| File::create(p).unwrap())
-            .collect();
+        // Legitimate user files & completed shares must remain untouched.
+        let good_share = dir.join("Vault.part1.ombracrx");
+        let user_file = dir.join("notes.txt");
+        let user_dir = dir.join("my_folder");
+        fs::write(&good_share, b"valid encrypted share").unwrap();
+        fs::write(&user_file, b"important user notes").unwrap();
+        fs::create_dir(&user_dir).unwrap();
+        fs::write(user_dir.join("keep.dat"), b"keep").unwrap();
 
-        split_directory(&src, files, 2, 2).unwrap();
+        // Orphaned Ombracrux crash artifacts to be detected and cleaned.
+        let orphan_partial = dir.join(".ombracrux-abc123.partial");
+        let orphan_staging = dir.join(".ombracrx-restore-deadbeef.tmp");
+        fs::write(&orphan_partial, vec![0u8; 512]).unwrap();
+        fs::create_dir(&orphan_staging).unwrap();
+        fs::write(orphan_staging.join("partial_plain.txt"), vec![1u8; 1024]).unwrap();
 
-        // Corrupt the encrypted payload body of Share #1 while leaving its header intact
-        let mut share1_bytes = fs::read(&share_paths_buf[0]).unwrap();
-        let last_idx = share1_bytes.len() - 5;
-        share1_bytes[last_idx] ^= 0xFF;
-        fs::write(&share_paths_buf[0], &share1_bytes).unwrap();
+        let scan = scan_hygiene_dir(dir).unwrap();
+        assert_eq!(scan.artifacts.len(), 2);
+        assert_eq!(scan.total_bytes, 1536);
 
-        let share_strings: Vec<String> = share_paths_buf
-            .iter()
-            .map(|p| p.to_str().unwrap().to_string())
-            .collect();
+        let clean = clean_hygiene_dir(dir).unwrap();
+        assert_eq!(clean.removed_count, 2);
+        assert_eq!(clean.reclaimed_bytes, 1536);
+        assert_eq!(clean.skipped_count, 0);
 
-        let mut headers = Vec::new();
-        let mut key_shares = Vec::new();
-        for path in &share_paths_buf {
-            let mut f = File::open(path).unwrap();
-            let h = ShareHeader::read_from(&mut f).unwrap();
-            key_shares.push(h.ssss_share_data.clone());
-            headers.push(h);
+        assert!(!orphan_partial.exists());
+        assert!(!orphan_staging.exists());
+        assert!(good_share.exists());
+        assert!(user_file.exists());
+        assert!(user_dir.join("keep.dat").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_skips_symlinks_masquerading_as_temp_artifacts() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("scan_target");
+        let outside = temp.path().join("outside_secret.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&outside, b"must never be deleted").unwrap();
+
+        let fake_partial = dir.join(".ombracrux-symlink.partial");
+        symlink(&outside, &fake_partial).unwrap();
+
+        let scan = scan_hygiene_dir(&dir).unwrap();
+        assert!(scan.artifacts.is_empty());
+
+        let clean = clean_hygiene_dir(&dir).unwrap();
+        assert_eq!(clean.removed_count, 0);
+        assert_eq!(clean.skipped_count, 1);
+        assert!(outside.exists());
+        assert!(fs::symlink_metadata(&fake_partial).is_ok());
+    }
+
+    #[test]
+    fn restore_fails_over_to_next_share_when_first_payload_is_corrupted() {
+        for suite in ALL_SUITES {
+            let temp = tempdir().unwrap();
+            let src = temp.path().join("src");
+            let shares_dir = temp.path().join("shares");
+            let restore_dir = temp.path().join("restored");
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&shares_dir).unwrap();
+            fs::create_dir_all(&restore_dir).unwrap();
+            fs::write(src.join("important.txt"), b"resilient threshold data").unwrap();
+
+            let share_paths_buf: Vec<PathBuf> = (1..=2)
+                .map(|i| shares_dir.join(format!("Vault.part{i}.ombracrx")))
+                .collect();
+            let files: Vec<File> = share_paths_buf
+                .iter()
+                .map(|p| File::create(p).unwrap())
+                .collect();
+
+            split_directory(&src, files, 2, 2, suite).unwrap();
+
+            // Corrupt the encrypted payload body of Share #1 while leaving its header intact
+            let mut share1_bytes = fs::read(&share_paths_buf[0]).unwrap();
+            let last_idx = share1_bytes.len() - 5;
+            share1_bytes[last_idx] ^= 0xFF;
+            fs::write(&share_paths_buf[0], &share1_bytes).unwrap();
+
+            let share_strings: Vec<String> = share_paths_buf
+                .iter()
+                .map(|p| p.to_str().unwrap().to_string())
+                .collect();
+
+            let mut headers = Vec::new();
+            let mut key_shares = Vec::new();
+            for path in &share_paths_buf {
+                let mut f = File::open(path).unwrap();
+                let h = ShareHeader::read_from(&mut f).unwrap();
+                assert_eq!(h.cipher_suite, suite);
+                key_shares.push(h.ssss_share_data.clone());
+                headers.push(h);
+            }
+
+            let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+            for h in &headers {
+                h.verify_auth(&master_key).unwrap();
+            }
+
+            let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
+                None,
+                &share_strings,
+                &headers,
+                suite,
+                &master_key,
+                headers[0].bundle_id,
+                headers[0].base_nonce_prefix,
+                &restore_dir,
+            )
+            .unwrap();
+
+            assert_eq!(attempt_idx, 1);
+            assert_eq!(used_share_index, 2);
+            assert_eq!(
+                fs::read(restored_path.join("important.txt")).unwrap(),
+                b"resilient threshold data"
+            );
         }
-
-        let master_key = reconstruct_key(&key_shares, 2).unwrap();
-        for h in &headers {
-            h.verify_auth(&master_key).unwrap();
-        }
-
-        let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
-            None,
-            &share_strings,
-            &headers,
-            &master_key,
-            headers[0].bundle_id,
-            headers[0].base_nonce_prefix,
-            &restore_dir,
-        )
-        .unwrap();
-
-        assert_eq!(attempt_idx, 1);
-        assert_eq!(used_share_index, 2);
-        assert_eq!(
-            fs::read(restored_path.join("important.txt")).unwrap(),
-            b"resilient threshold data"
-        );
     }
 
     #[test]
     fn restore_fails_over_across_multiple_damaged_shares_and_cleans_staging() {
-        let temp = tempdir().unwrap();
-        let src = temp.path().join("src");
-        let shares_dir = temp.path().join("shares");
-        let restore_dir = temp.path().join("restored");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&shares_dir).unwrap();
-        fs::create_dir_all(&restore_dir).unwrap();
-        fs::write(src.join("multi.txt"), b"survived two damaged shares").unwrap();
+        for suite in ALL_SUITES {
+            let temp = tempdir().unwrap();
+            let src = temp.path().join("src");
+            let shares_dir = temp.path().join("shares");
+            let restore_dir = temp.path().join("restored");
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&shares_dir).unwrap();
+            fs::create_dir_all(&restore_dir).unwrap();
+            fs::write(src.join("multi.txt"), b"survived two damaged shares").unwrap();
 
-        let share_paths_buf: Vec<PathBuf> = (1..=3)
-            .map(|i| shares_dir.join(format!("Vault.part{i}.ombracrx")))
-            .collect();
-        let files: Vec<File> = share_paths_buf
-            .iter()
-            .map(|p| File::create(p).unwrap())
-            .collect();
+            let share_paths_buf: Vec<PathBuf> = (1..=3)
+                .map(|i| shares_dir.join(format!("Vault.part{i}.ombracrx")))
+                .collect();
+            let files: Vec<File> = share_paths_buf
+                .iter()
+                .map(|p| File::create(p).unwrap())
+                .collect();
 
-        split_directory(&src, files, 2, 3).unwrap();
+            split_directory(&src, files, 2, 3, suite).unwrap();
 
-        // 1. Truncate Share #1's payload stream
-        let mut s1 = fs::read(&share_paths_buf[0]).unwrap();
-        s1.truncate(s1.len() - 25);
-        fs::write(&share_paths_buf[0], &s1).unwrap();
+            // 1. Truncate Share #1's payload stream
+            let mut s1 = fs::read(&share_paths_buf[0]).unwrap();
+            s1.truncate(s1.len() - 25);
+            fs::write(&share_paths_buf[0], &s1).unwrap();
 
-        // 2. Corrupt a ciphertext byte in Share #2
-        let mut s2 = fs::read(&share_paths_buf[1]).unwrap();
-        let idx = s2.len() - 6;
-        s2[idx] ^= 0xAA;
-        fs::write(&share_paths_buf[1], &s2).unwrap();
+            // 2. Corrupt a ciphertext byte in Share #2
+            let mut s2 = fs::read(&share_paths_buf[1]).unwrap();
+            let idx = s2.len() - 6;
+            s2[idx] ^= 0xAA;
+            fs::write(&share_paths_buf[1], &s2).unwrap();
 
-        let share_strings: Vec<String> = share_paths_buf
-            .iter()
-            .map(|p| p.to_str().unwrap().to_string())
-            .collect();
+            let share_strings: Vec<String> = share_paths_buf
+                .iter()
+                .map(|p| p.to_str().unwrap().to_string())
+                .collect();
 
-        let mut headers = Vec::new();
-        let mut key_shares = Vec::new();
-        for path in &share_paths_buf {
-            let mut f = File::open(path).unwrap();
-            let h = ShareHeader::read_from(&mut f).unwrap();
-            key_shares.push(h.ssss_share_data.clone());
-            headers.push(h);
+            let mut headers = Vec::new();
+            let mut key_shares = Vec::new();
+            for path in &share_paths_buf {
+                let mut f = File::open(path).unwrap();
+                let h = ShareHeader::read_from(&mut f).unwrap();
+                key_shares.push(h.ssss_share_data.clone());
+                headers.push(h);
+            }
+
+            let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+
+            let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
+                None,
+                &share_strings,
+                &headers,
+                suite,
+                &master_key,
+                headers[0].bundle_id,
+                headers[0].base_nonce_prefix,
+                &restore_dir,
+            )
+            .unwrap();
+
+            assert_eq!(attempt_idx, 2);
+            assert_eq!(used_share_index, 3);
+            assert_eq!(
+                fs::read(restored_path.join("multi.txt")).unwrap(),
+                b"survived two damaged shares"
+            );
+            assert_eq!(fs::read_dir(&restore_dir).unwrap().count(), 1);
         }
-
-        let master_key = reconstruct_key(&key_shares, 2).unwrap();
-
-        let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
-            None,
-            &share_strings,
-            &headers,
-            &master_key,
-            headers[0].bundle_id,
-            headers[0].base_nonce_prefix,
-            &restore_dir,
-        )
-        .unwrap();
-
-        assert_eq!(attempt_idx, 2);
-        assert_eq!(used_share_index, 3);
-        assert_eq!(
-            fs::read(restored_path.join("multi.txt")).unwrap(),
-            b"survived two damaged shares"
-        );
-        // Only the final restored folder should exist in restore_dir (zero leftover .tmp staging directories)
-        assert_eq!(fs::read_dir(&restore_dir).unwrap().count(), 1);
     }
 
     #[test]
     fn restore_leaves_no_staging_directories_when_all_shares_are_damaged() {
+        let suite = CipherSuite::CascadedXChaChaAes256GcmSiv;
         let temp = tempdir().unwrap();
         let src = temp.path().join("src");
         let shares_dir = temp.path().join("shares");
@@ -1297,9 +1678,8 @@ mod tests {
             .map(|p| File::create(p).unwrap())
             .collect();
 
-        split_directory(&src, files, 2, 2).unwrap();
+        split_directory(&src, files, 2, 2, suite).unwrap();
 
-        // Corrupt both Share #1 and Share #2 payloads
         for path in &share_paths_buf {
             let mut bytes = fs::read(path).unwrap();
             let last = bytes.len() - 4;
@@ -1321,12 +1701,13 @@ mod tests {
             headers.push(h);
         }
 
-        let master_key = reconstruct_key(&key_shares, 2).unwrap();
+        let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
 
         let err = restore_with_failover(
             None,
             &share_strings,
             &headers,
+            suite,
             &master_key,
             headers[0].bundle_id,
             headers[0].base_nonce_prefix,
@@ -1343,6 +1724,7 @@ mod tests {
     fn restore_aborts_immediately_without_failover_on_destination_permission_error() {
         use std::os::unix::fs::PermissionsExt;
 
+        let suite = CipherSuite::Aes256GcmSiv;
         let temp = tempdir().unwrap();
         let src = temp.path().join("src");
         let shares_dir = temp.path().join("shares");
@@ -1360,7 +1742,7 @@ mod tests {
             .map(|p| File::create(p).unwrap())
             .collect();
 
-        split_directory(&src, files, 2, 2).unwrap();
+        split_directory(&src, files, 2, 2, suite).unwrap();
 
         let share_strings: Vec<String> = share_paths_buf
             .iter()
@@ -1376,15 +1758,15 @@ mod tests {
             headers.push(h);
         }
 
-        let master_key = reconstruct_key(&key_shares, 2).unwrap();
+        let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
 
-        // Make destination directory read-only so staging directory creation fails with PermissionDenied
         fs::set_permissions(&readonly_dest, fs::Permissions::from_mode(0o555)).unwrap();
 
         let err = restore_with_failover(
             None,
             &share_strings,
             &headers,
+            suite,
             &master_key,
             headers[0].bundle_id,
             headers[0].base_nonce_prefix,
@@ -1392,10 +1774,8 @@ mod tests {
         )
         .unwrap_err();
 
-        // Restore write permissions so tempdir cleanup succeeds
         fs::set_permissions(&readonly_dest, fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Must report Destination error directly rather than looping across all shares
         assert!(
             err.contains("Destination error"),
             "Expected immediate Destination error, got: {err}"

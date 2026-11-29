@@ -6,18 +6,110 @@ use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
 pub const MAGIC_BYTES: &[u8; 8] = b"OMBRACRX";
-pub const FORMAT_VERSION: u16 = 4;
+pub const FORMAT_VERSION: u16 = 5;
 
 const MAX_SSSS_SHARE_LEN: usize = 4096;
-const HEADER_AUTH_INFO: &[u8] = b"ombracrux/v4/share-header-auth";
-const HEADER_AUTH_DOMAIN: &[u8] = b"Ombracrux authenticated share header v4\0";
+const HEADER_AUTH_INFO: &[u8] = b"ombracrux/v5/share-header-auth";
+const HEADER_AUTH_DOMAIN: &[u8] = b"Ombracrux authenticated share header v5\0";
 
 type HeaderMac = Hmac<Sha256>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum CipherSuite {
+    #[default]
+    XChaCha20Poly1305 = 1,
+    Aes256GcmSiv = 2,
+    CascadedXChaChaAes256GcmSiv = 3,
+}
+
+impl CipherSuite {
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_id(id: u8) -> io::Result<Self> {
+        match id {
+            1 => Ok(Self::XChaCha20Poly1305),
+            2 => Ok(Self::Aes256GcmSiv),
+            3 => Ok(Self::CascadedXChaChaAes256GcmSiv),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unsupported cipher suite ID: {id}"),
+            )),
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::XChaCha20Poly1305 => "xchacha20-poly1305",
+            Self::Aes256GcmSiv => "aes-256-gcm-siv",
+            Self::CascadedXChaChaAes256GcmSiv => "cascaded-xchacha20-aes256-gcm-siv",
+        }
+    }
+
+    pub fn from_code(code: &str) -> io::Result<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "xchacha20-poly1305" | "xchacha20poly1305" | "xchacha" => Ok(Self::XChaCha20Poly1305),
+            "aes-256-gcm-siv" | "aes256gcmsiv" | "aes-gcm-siv" => Ok(Self::Aes256GcmSiv),
+            "cascaded-xchacha20-aes256-gcm-siv"
+            | "xchacha20-aes256-gcm-siv"
+            | "cascaded"
+            | "cascade" => Ok(Self::CascadedXChaChaAes256GcmSiv),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unsupported cipher suite: '{code}'"),
+            )),
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::XChaCha20Poly1305 => "XChaCha20-Poly1305 (256-bit)",
+            Self::Aes256GcmSiv => "AES-256-GCM-SIV (256-bit)",
+            Self::CascadedXChaChaAes256GcmSiv => {
+                "XChaCha20-Poly1305 (AES-256-GCM-SIV) [512-bit Cascaded]"
+            }
+        }
+    }
+
+    /// Length in bytes of the raw master secret split via Shamir's Secret Sharing.
+    pub const fn master_key_len(self) -> usize {
+        match self {
+            Self::XChaCha20Poly1305 => 32,
+            Self::Aes256GcmSiv => 32,
+            Self::CascadedXChaChaAes256GcmSiv => 64,
+        }
+    }
+
+    /// Expected serialized byte length of a single `sharks` share (1-byte x + key bytes).
+    pub const fn expected_ssss_share_len(self) -> usize {
+        self.master_key_len() + 1
+    }
+
+    /// Authentication tag overhead per encrypted frame (excluding the 4-byte length prefix).
+    pub const fn tag_overhead(self) -> usize {
+        match self {
+            Self::XChaCha20Poly1305 => 16,
+            Self::Aes256GcmSiv => 16,
+            Self::CascadedXChaChaAes256GcmSiv => 32,
+        }
+    }
+
+    /// Exact serialized byte length of a v5 `ShareHeader` for this cipher suite.
+    pub const fn serialized_header_len(self) -> usize {
+        // magic(8) + version(2) + cipher_suite(1) + bundle_id(16)
+        // + total_shares(1) + threshold(1) + share_index(1)
+        // + base_nonce_prefix(16) + share_len(2) + header_auth(32) = 80 bytes
+        80 + self.expected_ssss_share_len()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ShareHeader {
     pub magic: [u8; 8],
     pub version: u16,
+    pub cipher_suite: CipherSuite,
     pub bundle_id: [u8; 16],
     pub total_shares: u8,
     pub threshold: u8,
@@ -57,18 +149,37 @@ impl ShareHeader {
             ));
         }
 
-        if self.ssss_share_data.is_empty() || self.ssss_share_data.len() > MAX_SSSS_SHARE_LEN {
+        let expected_len = self.cipher_suite.expected_ssss_share_len();
+        if self.ssss_share_data.len() != expected_len
+            || self.ssss_share_data.len() > MAX_SSSS_SHARE_LEN
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Invalid Shamir share-data length",
+                format!(
+                    "Invalid Shamir share-data length: expected {}, got {}",
+                    expected_len,
+                    self.ssss_share_data.len()
+                ),
             ));
         }
 
         Ok(())
     }
 
-    fn create_mac(&self, master_key: &[u8; 32]) -> io::Result<HeaderMac> {
+    fn create_mac(&self, master_key: &[u8]) -> io::Result<HeaderMac> {
         self.validate()?;
+
+        if master_key.len() != self.cipher_suite.master_key_len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Master key length mismatch for {}: expected {} bytes, got {}",
+                    self.cipher_suite.display_name(),
+                    self.cipher_suite.master_key_len(),
+                    master_key.len()
+                ),
+            ));
+        }
 
         let hkdf = Hkdf::<Sha256>::new(Some(&self.bundle_id[..]), master_key);
 
@@ -93,9 +204,10 @@ impl ShareHeader {
         mac.update(HEADER_AUTH_DOMAIN);
 
         // Authenticate every security-relevant header field, including
-        // the serialized Shamir share data.
+        // the cipher suite identifier and serialized Shamir share data.
         mac.update(&self.magic);
         mac.update(&self.version.to_be_bytes());
+        mac.update(&[self.cipher_suite.id()]);
         mac.update(&self.bundle_id);
         mac.update(&[self.total_shares, self.threshold, self.share_index]);
         mac.update(&self.base_nonce_prefix);
@@ -114,14 +226,14 @@ impl ShareHeader {
     }
 
     /// Calculates and stores the authenticator for this individual share.
-    pub fn sign(&mut self, master_key: &[u8; 32]) -> io::Result<()> {
+    pub fn sign(&mut self, master_key: &[u8]) -> io::Result<()> {
         let tag = self.create_mac(master_key)?.finalize().into_bytes();
         self.header_auth.copy_from_slice(&tag);
         Ok(())
     }
 
     /// Verifies the header tag in constant time using HMAC verification.
-    pub fn verify_auth(&self, master_key: &[u8; 32]) -> io::Result<()> {
+    pub fn verify_auth(&self, master_key: &[u8]) -> io::Result<()> {
         self.create_mac(master_key)?
             .verify_slice(&self.header_auth)
             .map_err(|_| {
@@ -137,6 +249,7 @@ impl ShareHeader {
 
         writer.write_all(&self.magic)?;
         writer.write_u16::<BigEndian>(self.version)?;
+        writer.write_u8(self.cipher_suite.id())?;
         writer.write_all(&self.bundle_id)?;
         writer.write_u8(self.total_shares)?;
         writer.write_u8(self.threshold)?;
@@ -160,8 +273,24 @@ impl ShareHeader {
     pub fn read_from<R: Read>(mut reader: R) -> io::Result<Self> {
         let mut magic = [0u8; 8];
         reader.read_exact(&mut magic)?;
+        if magic != *MAGIC_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid share magic bytes",
+            ));
+        }
 
         let version = reader.read_u16::<BigEndian>()?;
+        if version != FORMAT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Unsupported share format version: v{version} (expected v{FORMAT_VERSION})"
+                ),
+            ));
+        }
+
+        let cipher_suite = CipherSuite::from_id(reader.read_u8()?)?;
 
         let mut bundle_id = [0u8; 16];
         reader.read_exact(&mut bundle_id)?;
@@ -191,6 +320,7 @@ impl ShareHeader {
         let header = Self {
             magic,
             version,
+            cipher_suite,
             bundle_id,
             total_shares,
             threshold,
@@ -210,39 +340,48 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn sample_header() -> ShareHeader {
+    fn sample_header(suite: CipherSuite) -> ShareHeader {
         ShareHeader {
             magic: *MAGIC_BYTES,
             version: FORMAT_VERSION,
+            cipher_suite: suite,
             bundle_id: [3u8; 16],
             total_shares: 5,
             threshold: 3,
             share_index: 1,
             base_nonce_prefix: [7u8; 16],
-            ssss_share_data: vec![1, 2, 3, 4, 5],
+            ssss_share_data: vec![1u8; suite.expected_ssss_share_len()],
             header_auth: [0u8; 32],
         }
     }
 
     #[test]
-    fn header_authentication_survives_serialization() {
-        let key = [42u8; 32];
-        let mut header = sample_header();
+    fn header_authentication_survives_serialization_for_all_suites() {
+        for suite in [
+            CipherSuite::XChaCha20Poly1305,
+            CipherSuite::Aes256GcmSiv,
+            CipherSuite::CascadedXChaChaAes256GcmSiv,
+        ] {
+            let key = vec![42u8; suite.master_key_len()];
+            let mut header = sample_header(suite);
 
-        header.sign(&key).unwrap();
-        header.verify_auth(&key).unwrap();
+            header.sign(&key).unwrap();
+            header.verify_auth(&key).unwrap();
 
-        let mut serialized = Vec::new();
-        header.write_to(&mut serialized).unwrap();
+            let mut serialized = Vec::new();
+            header.write_to(&mut serialized).unwrap();
+            assert_eq!(serialized.len(), suite.serialized_header_len());
 
-        let decoded = ShareHeader::read_from(Cursor::new(serialized)).unwrap();
-        decoded.verify_auth(&key).unwrap();
+            let decoded = ShareHeader::read_from(Cursor::new(serialized)).unwrap();
+            assert_eq!(decoded.cipher_suite, suite);
+            decoded.verify_auth(&key).unwrap();
+        }
     }
 
     #[test]
     fn modified_share_data_fails_authentication() {
         let key = [42u8; 32];
-        let mut header = sample_header();
+        let mut header = sample_header(CipherSuite::XChaCha20Poly1305);
 
         header.sign(&key).unwrap();
         header.ssss_share_data[0] ^= 0x80;
@@ -253,7 +392,7 @@ mod tests {
     #[test]
     fn modified_share_index_fails_authentication() {
         let key = [42u8; 32];
-        let mut header = sample_header();
+        let mut header = sample_header(CipherSuite::XChaCha20Poly1305);
 
         header.sign(&key).unwrap();
         header.share_index = 2;
@@ -262,8 +401,19 @@ mod tests {
     }
 
     #[test]
+    fn modified_cipher_suite_fails_authentication() {
+        let key = [42u8; 32];
+        let mut header = sample_header(CipherSuite::XChaCha20Poly1305);
+
+        header.sign(&key).unwrap();
+        header.cipher_suite = CipherSuite::Aes256GcmSiv;
+
+        assert!(header.verify_auth(&key).is_err());
+    }
+
+    #[test]
     fn incorrect_master_key_fails_authentication() {
-        let mut header = sample_header();
+        let mut header = sample_header(CipherSuite::XChaCha20Poly1305);
         header.sign(&[42u8; 32]).unwrap();
 
         assert!(header.verify_auth(&[43u8; 32]).is_err());
@@ -272,7 +422,7 @@ mod tests {
     #[test]
     fn modified_serialized_header_tag_fails_authentication() {
         let key = [42u8; 32];
-        let mut header = sample_header();
+        let mut header = sample_header(CipherSuite::Aes256GcmSiv);
 
         header.sign(&key).unwrap();
 
@@ -286,5 +436,16 @@ mod tests {
         let decoded = ShareHeader::read_from(Cursor::new(serialized)).unwrap();
 
         assert!(decoded.verify_auth(&key).is_err());
+    }
+
+    #[test]
+    fn legacy_v4_header_is_rejected_with_unsupported_version() {
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(MAGIC_BYTES);
+        legacy.extend_from_slice(&4u16.to_be_bytes());
+        legacy.extend_from_slice(&[0u8; 102]);
+
+        let err = ShareHeader::read_from(Cursor::new(legacy)).unwrap_err();
+        assert!(err.to_string().contains("Unsupported share format version"));
     }
 }

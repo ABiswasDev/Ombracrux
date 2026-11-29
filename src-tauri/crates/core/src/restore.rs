@@ -1,18 +1,15 @@
-use crate::format::FORMAT_VERSION;
+use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
+use crate::format::CipherSuite;
 
 use byteorder::{BigEndian, ReadBytesExt};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::RngCore;
+use rayon::prelude::*;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-
-const CHUNK_SIZE: usize = 1024 * 1024;
-const AEAD_TAG_SIZE: usize = 16;
-const MAX_CIPHERTEXT_SIZE: usize = CHUNK_SIZE + AEAD_TAG_SIZE;
 
 /// Distinguishes recoverable share/payload corruption from unrecoverable
 /// destination filesystem errors so multi-share failover only retries when
@@ -57,40 +54,15 @@ fn is_destination_io_error(error: &io::Error) -> bool {
     )
 }
 
-fn derive_nonce(prefix: &[u8; 16], chunk_index: u64) -> XNonce {
-    let mut nonce_bytes = [0u8; 24];
-    nonce_bytes[..16].copy_from_slice(prefix);
-    nonce_bytes[16..].copy_from_slice(&chunk_index.to_be_bytes());
-
-    *XNonce::from_slice(&nonce_bytes)
-}
-
-fn construct_aad(
-    bundle_id: &[u8; 16],
-    chunk_index: u64,
-    plaintext_len: u32,
-    total_plaintext_len: u64,
-    is_final: bool,
-) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(39);
-
-    aad.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
-    aad.extend_from_slice(bundle_id);
-    aad.extend_from_slice(&chunk_index.to_be_bytes());
-    aad.extend_from_slice(&plaintext_len.to_be_bytes());
-    aad.extend_from_slice(&total_plaintext_len.to_be_bytes());
-    aad.push(u8::from(is_final));
-
-    aad
-}
-
 struct DecryptReader<R: Read> {
     reader: R,
-    cipher: XChaCha20Poly1305,
+    cipher: StreamCipher,
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     chunk_index: u64,
     total_plaintext_len: u64,
+    batch_limit: usize,
+    pending_chunks: VecDeque<Vec<u8>>,
     buffer: Vec<u8>,
     buffer_pos: usize,
     final_seen: bool,
@@ -100,90 +72,141 @@ struct DecryptReader<R: Read> {
 impl<R: Read> DecryptReader<R> {
     fn new(
         reader: R,
-        master_key: &[u8; 32],
+        cipher_suite: CipherSuite,
+        master_key: &[u8],
         bundle_id: [u8; 16],
         base_nonce_prefix: [u8; 16],
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let cipher = StreamCipher::new(cipher_suite, master_key)?;
+
+        Ok(Self {
             reader,
-            cipher: XChaCha20Poly1305::new(master_key.into()),
+            cipher,
             bundle_id,
             base_nonce_prefix,
             chunk_index: 0,
             total_plaintext_len: 0,
+            batch_limit: parallel_batch_limit(),
+            pending_chunks: VecDeque::new(),
             buffer: Vec::new(),
             buffer_pos: 0,
             final_seen: false,
             stream_failed: false,
-        }
+        })
     }
 
-    fn read_next_frame(&mut self) -> io::Result<bool> {
-        let frame_len = match self.reader.read_u32::<BigEndian>() {
-            Ok(length) => length as usize,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+    fn read_next_batch(&mut self) -> io::Result<bool> {
+        if self.final_seen {
+            return Ok(false);
+        }
+
+        let tag_overhead = self.cipher.suite().tag_overhead();
+        let max_ciphertext_size = CHUNK_SIZE + tag_overhead;
+
+        let mut raw_chunks: Vec<(u64, Vec<u8>)> = Vec::with_capacity(self.batch_limit);
+        let mut final_tag: Option<Vec<u8>> = None;
+
+        while raw_chunks.len() < self.batch_limit {
+            let frame_len = match self.reader.read_u32::<BigEndian>() {
+                Ok(length) => length as usize,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.stream_failed = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Missing final record or truncated frame length",
+                    ));
+                }
+                Err(error) => {
+                    self.stream_failed = true;
+                    return Err(error);
+                }
+            };
+
+            if frame_len < tag_overhead || frame_len > max_ciphertext_size {
                 self.stream_failed = true;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Missing final record or truncated frame length",
+                    "Invalid encrypted frame length",
                 ));
             }
-            Err(error) => {
+
+            let mut ciphertext = vec![0u8; frame_len];
+            if let Err(error) = self.reader.read_exact(&mut ciphertext) {
                 self.stream_failed = true;
                 return Err(error);
             }
-        };
 
-        if frame_len < AEAD_TAG_SIZE || frame_len > MAX_CIPHERTEXT_SIZE {
-            self.stream_failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid encrypted frame length",
-            ));
-        }
+            // A frame containing only the authentication tag(s) represents the
+            // dedicated final record. It is not a data chunk.
+            if frame_len == tag_overhead {
+                final_tag = Some(ciphertext);
+                break;
+            }
 
-        let mut ciphertext = vec![0u8; frame_len];
-        if let Err(error) = self.reader.read_exact(&mut ciphertext) {
-            self.stream_failed = true;
-            return Err(error);
-        }
+            let expected_plaintext_len = frame_len - tag_overhead;
+            let current_index = self.chunk_index;
 
-        // A frame containing only the authentication tag represents the
-        // dedicated final record. It is not a data chunk.
-        if frame_len == AEAD_TAG_SIZE {
-            let final_aad = construct_aad(
-                &self.bundle_id,
-                self.chunk_index,
-                0,
-                self.total_plaintext_len,
-                true,
-            );
-
-            let final_nonce = derive_nonce(&self.base_nonce_prefix, self.chunk_index);
-
-            let plaintext = self
-                .cipher
-                .decrypt(
-                    &final_nonce,
-                    Payload {
-                        msg: &ciphertext,
-                        aad: &final_aad,
-                    },
-                )
-                .map_err(|_| {
+            self.total_plaintext_len = self
+                .total_plaintext_len
+                .checked_add(expected_plaintext_len as u64)
+                .ok_or_else(|| {
                     self.stream_failed = true;
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "Final-record authentication failed",
+                        "Plaintext stream length overflow",
                     )
                 })?;
 
-            if !plaintext.is_empty() {
+            self.chunk_index = self.chunk_index.checked_add(1).ok_or_else(|| {
                 self.stream_failed = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Final record unexpectedly contains data",
-                ));
+                io::Error::new(io::ErrorKind::InvalidData, "Chunk counter overflow")
+            })?;
+
+            raw_chunks.push((current_index, ciphertext));
+        }
+
+        if !raw_chunks.is_empty() {
+            let cipher = &self.cipher;
+            let bundle_id = &self.bundle_id;
+            let base_nonce_prefix = &self.base_nonce_prefix;
+
+            let decrypted: io::Result<Vec<Vec<u8>>> = raw_chunks
+                .into_par_iter()
+                .map(|(idx, ciphertext)| {
+                    cipher
+                        .decrypt_chunk(bundle_id, base_nonce_prefix, idx, &ciphertext)
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Chunk authentication failed: data may be corrupted or tampered with",
+                            )
+                        })
+                })
+                .collect();
+
+            match decrypted {
+                Ok(plaintexts) => {
+                    for plaintext in plaintexts {
+                        self.pending_chunks.push_back(plaintext);
+                    }
+                }
+                Err(error) => {
+                    self.stream_failed = true;
+                    return Err(error);
+                }
+            }
+        }
+
+        if let Some(final_ciphertext) = final_tag {
+            if let Err(error) = self.cipher.verify_final_record(
+                &self.bundle_id,
+                &self.base_nonce_prefix,
+                self.chunk_index,
+                self.total_plaintext_len,
+                &final_ciphertext,
+            ) {
+                self.stream_failed = true;
+                return Err(error);
             }
 
             // The final record must be the last item in the share stream.
@@ -204,74 +227,9 @@ impl<R: Read> DecryptReader<R> {
             }
 
             self.final_seen = true;
-            return Ok(false);
         }
 
-        let plaintext_len = frame_len - AEAD_TAG_SIZE;
-
-        if plaintext_len == 0 || plaintext_len > CHUNK_SIZE {
-            self.stream_failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid plaintext chunk length",
-            ));
-        }
-
-        let aad = construct_aad(
-            &self.bundle_id,
-            self.chunk_index,
-            plaintext_len as u32,
-            0,
-            false,
-        );
-
-        let nonce = derive_nonce(&self.base_nonce_prefix, self.chunk_index);
-
-        let plaintext = self
-            .cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                self.stream_failed = true;
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Chunk authentication failed: data may be corrupted or tampered with",
-                )
-            })?;
-
-        if plaintext.len() != plaintext_len {
-            self.stream_failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Authenticated chunk length mismatch",
-            ));
-        }
-
-        self.total_plaintext_len = self
-            .total_plaintext_len
-            .checked_add(plaintext.len() as u64)
-            .ok_or_else(|| {
-                self.stream_failed = true;
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Plaintext stream length overflow",
-                )
-            })?;
-
-        self.chunk_index = self.chunk_index.checked_add(1).ok_or_else(|| {
-            self.stream_failed = true;
-            io::Error::new(io::ErrorKind::InvalidData, "Chunk counter overflow")
-        })?;
-
-        self.buffer = plaintext;
-        self.buffer_pos = 0;
-
-        Ok(true)
+        Ok(!self.pending_chunks.is_empty())
     }
 }
 
@@ -293,6 +251,12 @@ impl<R: Read> Read for DecryptReader<R> {
                 return Ok(count);
             }
 
+            if let Some(next_chunk) = self.pending_chunks.pop_front() {
+                self.buffer = next_chunk;
+                self.buffer_pos = 0;
+                continue;
+            }
+
             self.buffer.clear();
             self.buffer_pos = 0;
 
@@ -300,7 +264,7 @@ impl<R: Read> Read for DecryptReader<R> {
                 return Ok(0);
             }
 
-            if !self.read_next_frame()? {
+            if !self.read_next_batch()? {
                 return Ok(0);
             }
         }
@@ -355,7 +319,8 @@ fn create_private_staging_dir(output_root: &Path) -> io::Result<(PathBuf, PathBu
 /// destination filesystem.
 pub fn restore_pipeline_classified<R: Read>(
     share_file: R,
-    master_key: &[u8; 32],
+    cipher_suite: CipherSuite,
+    master_key: &[u8],
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     output_root: &Path,
@@ -367,11 +332,17 @@ pub fn restore_pipeline_classified<R: Read>(
         )));
     }
 
+    let mut decrypt_stream = DecryptReader::new(
+        share_file,
+        cipher_suite,
+        master_key,
+        bundle_id,
+        base_nonce_prefix,
+    )
+    .map_err(RestoreError::PayloadOrArchive)?;
+
     let (staging_path, final_path) =
         create_private_staging_dir(output_root).map_err(RestoreError::Destination)?;
-
-    let mut decrypt_stream =
-        DecryptReader::new(share_file, master_key, bundle_id, base_nonce_prefix);
 
     let unpack_result: io::Result<()> = (|| {
         // The TAR reader may stop after the TAR end markers. The explicit
@@ -385,6 +356,14 @@ pub fn restore_pipeline_classified<R: Read>(
         // Do not publish the staged files unless every chunk and the
         // authenticated final record have been read and validated.
         io::copy(&mut decrypt_stream, &mut io::sink())?;
+
+        if !decrypt_stream.final_seen {
+            decrypt_stream.stream_failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Share stream ended without an authenticated final record",
+            ));
+        }
 
         Ok(())
     })();
@@ -425,13 +404,15 @@ pub fn restore_pipeline_classified<R: Read>(
 /// fully authenticated result is published as a new child directory.
 pub fn restore_pipeline<R: Read>(
     share_file: R,
-    master_key: &[u8; 32],
+    cipher_suite: CipherSuite,
+    master_key: &[u8],
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     output_root: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     restore_pipeline_classified(
         share_file,
+        cipher_suite,
         master_key,
         bundle_id,
         base_nonce_prefix,

@@ -23,6 +23,43 @@ ombracrux-core = { path = "crates/core" }
 tar = "0.4"
 tempfile = "3"
 fs2 = "0.4"
+rayon = "1.10"
+
+[profile.dev.package.ombracrux-core]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.aes-gcm-siv]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.hkdf]
+opt-level = 3
+
+[profile.dev.package.sharks]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

@@ -2,9 +2,22 @@ use anyhow::{anyhow, Result};
 use sharks::{Share, Sharks};
 pub use zeroize::Zeroizing;
 
-/// Splits a 256-bit (32-byte) master key into `total_shares` using Shamir's Secret Sharing,
-/// requiring at least `threshold` shares to reconstruct.
-pub fn split_key(key: &[u8; 32], threshold: u8, total_shares: u8) -> Result<Vec<Vec<u8>>> {
+fn validate_key_len(key_len: usize) -> Result<()> {
+    if key_len != 32 && key_len != 64 {
+        return Err(anyhow!(
+            "Unsupported master key length: expected 32 (256-bit) or 64 (512-bit), got {}",
+            key_len
+        ));
+    }
+    Ok(())
+}
+
+/// Splits a 256-bit (32-byte) or 512-bit (64-byte) master key into `total_shares`
+/// using Shamir's Secret Sharing over GF(2^8), requiring at least `threshold`
+/// shares to reconstruct.
+pub fn split_key(key: &[u8], threshold: u8, total_shares: u8) -> Result<Vec<Vec<u8>>> {
+    validate_key_len(key.len())?;
+
     if threshold == 0 || total_shares == 0 || threshold > total_shares {
         return Err(anyhow!(
             "Invalid split parameters: threshold must be >= 1 and <= total_shares"
@@ -22,10 +35,16 @@ pub fn split_key(key: &[u8; 32], threshold: u8, total_shares: u8) -> Result<Vec<
     Ok(shares)
 }
 
-/// Reconstructs the 32-byte master key from a slice of raw share byte vectors.
-/// Both the intermediate secret buffer and returned key are wrapped in `Zeroizing`
-/// so key material is wiped from RAM when dropped.
-pub fn reconstruct_key(shares_bytes: &[Vec<u8>], threshold: u8) -> Result<Zeroizing<[u8; 32]>> {
+/// Reconstructs the master key of `expected_key_len` bytes from a slice of raw
+/// share byte vectors. Both the intermediate secret buffer and returned key are
+/// wrapped in `Zeroizing` so key material is wiped from RAM when dropped.
+pub fn reconstruct_key(
+    shares_bytes: &[Vec<u8>],
+    threshold: u8,
+    expected_key_len: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    validate_key_len(expected_key_len)?;
+
     if threshold == 0 {
         return Err(anyhow!("Threshold must be at least 1"));
     }
@@ -52,16 +71,15 @@ pub fn reconstruct_key(shares_bytes: &[Vec<u8>], threshold: u8) -> Result<Zeroiz
             .map_err(|e| anyhow!("Failed to reconstruct secret: {}", e))?,
     );
 
-    if secret.len() != 32 {
+    if secret.len() != expected_key_len {
         return Err(anyhow!(
-            "Reconstructed key has invalid length: expected 32, got {}",
+            "Reconstructed key has invalid length: expected {}, got {}",
+            expected_key_len,
             secret.len()
         ));
     }
 
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&secret);
-    Ok(key)
+    Ok(secret)
 }
 
 #[cfg(test)]
@@ -73,10 +91,27 @@ mod tests {
         let master_key = [42u8; 32];
         let shares = split_key(&master_key, 3, 5).unwrap();
         assert_eq!(shares.len(), 5);
+        assert_eq!(shares[0].len(), 33);
 
         let subset = &shares[1..4];
-        let recovered = reconstruct_key(subset, 3).unwrap();
-        assert_eq!(*recovered, master_key);
+        let recovered = reconstruct_key(subset, 3, 32).unwrap();
+        assert_eq!(recovered.as_slice(), &master_key);
+    }
+
+    #[test]
+    fn test_split_and_reconstruct_512_bit_cascaded_key() {
+        let mut master_key = [0u8; 64];
+        for (i, byte) in master_key.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add(13);
+        }
+
+        let shares = split_key(&master_key, 3, 5).unwrap();
+        assert_eq!(shares.len(), 5);
+        assert_eq!(shares[0].len(), 65);
+
+        let subset = &[shares[0].clone(), shares[2].clone(), shares[4].clone()];
+        let recovered = reconstruct_key(subset, 3, 64).unwrap();
+        assert_eq!(recovered.as_slice(), &master_key);
     }
 
     #[test]
@@ -85,7 +120,7 @@ mod tests {
         let shares = split_key(&master_key, 3, 5).unwrap();
 
         let subset = &shares[0..2];
-        assert!(reconstruct_key(subset, 3).is_err());
+        assert!(reconstruct_key(subset, 3, 32).is_err());
     }
 
     #[test]
@@ -94,5 +129,15 @@ mod tests {
         assert!(split_key(&master_key, 0, 5).is_err());
         assert!(split_key(&master_key, 5, 0).is_err());
         assert!(split_key(&master_key, 6, 5).is_err());
+    }
+
+    #[test]
+    fn test_invalid_key_length_rejected() {
+        let short_key = [7u8; 16];
+        assert!(split_key(&short_key, 2, 3).is_err());
+
+        let valid_shares = split_key(&[5u8; 32], 2, 3).unwrap();
+        assert!(reconstruct_key(&valid_shares[0..2], 2, 64).is_err());
+        assert!(reconstruct_key(&valid_shares[0..2], 2, 16).is_err());
     }
 }

@@ -12,10 +12,13 @@
     "windows": [
       {
         "title": "Ombracrux 0.3.0",
-        "width": 680,
-        "height": 750,
-        "resizable": false,
-        "maximizable": false
+        "width": 1020,
+        "height": 740,
+        "minWidth": 880,
+        "minHeight": 640,
+        "resizable": true,
+        "maximizable": true,
+        "center": true
       }
     ],
     "security": {
