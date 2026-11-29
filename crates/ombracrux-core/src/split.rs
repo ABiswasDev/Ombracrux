@@ -2,20 +2,27 @@ use anyhow::{anyhow, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
-use crate::archive::stream_directory_to_memory;
-use crate::crypto::{encrypt_pipeline, CHUNK_SIZE};
+use crate::archive::stream_directory_to_memory_cancellable;
+use crate::crypto::{encrypt_pipeline_cancellable, CHUNK_SIZE};
 use crate::format::{CipherSuite, ShareHeader, FORMAT_VERSION, MAGIC_BYTES};
 use crate::shares::split_key;
 
-pub fn split_directory<W: Write>(
+pub fn split_directory_cancellable<W: Write>(
     src_dir: &Path,
     mut output_files: Vec<W>,
     threshold: u8,
     total_shares: u8,
     cipher_suite: CipherSuite,
+    cancel: Arc<AtomicBool>,
 ) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("Operation cancelled by user"));
+    }
+
     if !src_dir.is_dir() {
         return Err(anyhow!("The selected source path is not a directory"));
     }
@@ -42,6 +49,10 @@ pub fn split_directory<W: Write>(
     let key_shares = split_key(&master_key, threshold, total_shares)?;
 
     for (index, file) in output_files.iter_mut().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("Operation cancelled by user"));
+        }
+
         let share_index = u8::try_from(index + 1)
             .map_err(|_| anyhow!("Share index exceeds the supported range"))?;
 
@@ -64,17 +75,41 @@ pub fn split_directory<W: Write>(
     }
 
     // Bounded-memory TAR streaming. No plaintext TAR file is created.
-    let receiver = stream_directory_to_memory(src_dir, CHUNK_SIZE);
+    let receiver = stream_directory_to_memory_cancellable(src_dir, CHUNK_SIZE, Arc::clone(&cancel));
 
-    encrypt_pipeline(
+    encrypt_pipeline_cancellable(
         receiver,
         output_files,
         cipher_suite,
         &master_key,
         bundle_id,
         base_nonce_prefix,
+        &cancel,
     )
-    .map_err(|error| anyhow!("Encryption pipeline failed: {error}"))?;
+    .map_err(|error| {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow!("Operation cancelled by user")
+        } else {
+            anyhow!("Encryption pipeline failed: {error}")
+        }
+    })?;
 
     Ok(())
+}
+
+pub fn split_directory<W: Write>(
+    src_dir: &Path,
+    output_files: Vec<W>,
+    threshold: u8,
+    total_shares: u8,
+    cipher_suite: CipherSuite,
+) -> Result<()> {
+    split_directory_cancellable(
+        src_dir,
+        output_files,
+        threshold,
+        total_shares,
+        cipher_suite,
+        Arc::new(AtomicBool::new(false)),
+    )
 }

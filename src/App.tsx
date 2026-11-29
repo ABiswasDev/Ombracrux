@@ -113,14 +113,23 @@ function formatBytes(bytes: number): string {
   return `${value >= 100 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
 }
 
+function formatOperationError(err: unknown): string {
+  const msg = String(err);
+  if (msg.toLowerCase().includes("cancelled by user")) {
+    return "Cancelled: Operation stopped and temporary files were cleaned up.";
+  }
+  return `Error: ${msg}`;
+}
+
 function App() {
   const [tab, setTab] = useState<"split" | "restore">("split");
 
-  // Shared Progress State
+  // Shared Progress & Cancellation State
   const [progress, setProgress] = useState(0);
   const [eta, setEta] = useState(0);
   const [processMsg, setProcessMsg] = useState("");
   const [activeOp, setActiveOp] = useState<ActiveOp>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
   const isProcessing = activeOp !== null;
 
   // Split State
@@ -411,10 +420,23 @@ function App() {
     setProgress(0);
     setEta(0);
     setProcessMsg("");
+    setIsCancelling(false);
     setActiveOp(op);
   };
 
+  const handleCancel = async () => {
+    if (!isProcessing || isCancelling) return;
+    setIsCancelling(true);
+    setProcessMsg("Cancelling operation and cleaning up temporary files...");
+    try {
+      await invoke<boolean>("cancel_operation");
+    } catch {
+      // Worker may have already finished; state resets when invoke resolves.
+    }
+  };
+
   const formatEta = (secs: number) => {
+    if (isCancelling) return "Cancelling...";
     if (secs <= 0) return progress >= 100 ? "Completed!" : "Calculating...";
     return secs > 60
       ? `${Math.floor(secs / 60)}m ${Math.floor(secs % 60)}s remaining`
@@ -442,8 +464,10 @@ function App() {
       setSplitStatus(result);
     } catch (err) {
       setProcessMsg("");
-      setSplitStatus(`Error: ${err}`);
+      setProgress(0);
+      setSplitStatus(formatOperationError(err));
     }
+    setIsCancelling(false);
     setActiveOp(null);
   };
 
@@ -460,8 +484,10 @@ function App() {
       setRestoreStatus(result);
     } catch (err) {
       setProcessMsg("");
-      setRestoreStatus(`Error: ${err}`);
+      setProgress(0);
+      setRestoreStatus(formatOperationError(err));
     }
+    setIsCancelling(false);
     setActiveOp(null);
   };
 
@@ -481,14 +507,17 @@ function App() {
       setRestoreStatus(result);
     } catch (err) {
       setProcessMsg("");
-      setRestoreStatus(`Error: ${err}`);
+      setProgress(0);
+      setRestoreStatus(formatOperationError(err));
     }
+    setIsCancelling(false);
     setActiveOp(null);
   };
 
   const currentStatus = tab === "split" ? splitStatus : restoreStatus;
   const isErrorStatus = currentStatus.startsWith("Error:");
-  const hasSuccess = Boolean(currentStatus && !isErrorStatus);
+  const isCancelledStatus = currentStatus.startsWith("Cancelled:");
+  const hasSuccess = Boolean(currentStatus && !isErrorStatus && !isCancelledStatus);
   const canLoseShares = Math.max(0, totalShares - threshold);
 
   // Determine 3-stage pipeline progress indicators
@@ -904,8 +933,8 @@ function App() {
                 <div className="inline-error">Share Set Error: {shareInspectError}</div>
               ) : (
                 <div className="storage-placeholder">
-                  Select your `.ombracrx` shares on the left to inspect bundle compatibility,
-                  detected cipher suite, and threshold readiness.
+                  Select your <code>.ombracrx</code> shares on the left to inspect bundle
+                  compatibility, detected cipher suite, and threshold readiness.
                 </div>
               )}
             </section>
@@ -917,7 +946,15 @@ function App() {
       <section className="action-dock">
         <div
           className={`dock-status ${
-            isErrorStatus ? "error" : hasSuccess ? "success" : processMsg ? "active" : ""
+            isErrorStatus
+              ? "error"
+              : isCancelledStatus
+              ? "cancelled"
+              : hasSuccess
+              ? "success"
+              : processMsg
+              ? "active"
+              : ""
           }`}
         >
           {currentStatus ||
@@ -947,20 +984,45 @@ function App() {
         <div className="progress-area">
           <div className="progress-stats">
             <span>{progress.toFixed(0)}%</span>
-            <span>{isProcessing ? formatEta(eta) : hasSuccess ? "Completed!" : "Idle"}</span>
+            <span>
+              {isProcessing
+                ? formatEta(eta)
+                : hasSuccess
+                ? "Completed!"
+                : isCancelledStatus
+                ? "Cancelled"
+                : "Idle"}
+            </span>
           </div>
           <div className="progress-bar-container">
             <div className="progress-bar" style={{ width: `${progress}%` }}></div>
           </div>
         </div>
 
-        {tab === "split" ? (
+        {isProcessing ? (
+          <div className="dock-active-row">
+            <button type="button" className="primary-btn" disabled>
+              {activeOp === "split"
+                ? "Encrypting & Splitting Shares..."
+                : activeOp === "verify"
+                ? "Verifying Shares..."
+                : "Recovering & Unpacking..."}
+            </button>
+            <button
+              type="button"
+              className="cancel-btn"
+              onClick={handleCancel}
+              disabled={isCancelling}
+            >
+              {isCancelling ? "Cancelling..." : "Cancel"}
+            </button>
+          </div>
+        ) : tab === "split" ? (
           <button
             type="button"
             className="primary-btn"
             onClick={handleSplit}
             disabled={
-              isProcessing ||
               Boolean(preflightError) ||
               Boolean(preflight?.insufficient_space) ||
               totalShares < 2 ||
@@ -969,7 +1031,7 @@ function App() {
               threshold > totalShares
             }
           >
-            {activeOp === "split" ? "Encrypting & Splitting Shares..." : "Create Secure Shares"}
+            Create Secure Shares
           </button>
         ) : (
           <div className="dock-btn-row">
@@ -978,26 +1040,24 @@ function App() {
               className="secondary-btn"
               onClick={handleVerify}
               disabled={
-                isProcessing ||
                 sharePaths.length === 0 ||
                 Boolean(shareInspectError) ||
                 Boolean(shareInspection && !shareInspection.meets_threshold)
               }
             >
-              {activeOp === "verify" ? "Verifying Shares..." : "Verify Shares (Dry Run)"}
+              Verify Shares (Dry Run)
             </button>
             <button
               type="button"
               className="primary-btn"
               onClick={handleRestore}
               disabled={
-                isProcessing ||
                 sharePaths.length === 0 ||
                 Boolean(shareInspectError) ||
                 Boolean(shareInspection && !shareInspection.meets_threshold)
               }
             >
-              {activeOp === "restore" ? "Recovering & Unpacking..." : "Recover & Unpack"}
+              Recover &amp; Unpack
             </button>
           </div>
         )}
@@ -1089,8 +1149,8 @@ function App() {
             )}
 
             <div className="field-hint">
-              Safe scope: Never touches completed `.ombracrx` shares, recovery manifests, or user
-              files, and skips symbolic links. Uses standard OS unlinking (does not guarantee
+              Safe scope: Never touches completed <code>.ombracrx</code> shares, recovery manifests,
+              or user files, and skips symbolic links. Uses standard OS unlinking (does not guarantee
               physical flash block erasure).
             </div>
 

@@ -2,22 +2,115 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Result as IoResult, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fs2::available_space;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 use ombracrux_core::crypto::CHUNK_SIZE;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
+use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists};
+use ombracrux_core::hygiene::{clean_hygiene_dir, scan_hygiene_dir};
 use ombracrux_core::manifest::write_recovery_files;
 use ombracrux_core::preflight::{PreflightReport, scan_preflight};
-use ombracrux_core::restore::restore_pipeline_classified;
+use ombracrux_core::restore::restore_pipeline_classified_cancellable;
 use ombracrux_core::shares::{Zeroizing, reconstruct_key};
-use ombracrux_core::split::split_directory;
-use ombracrux_core::verify::verify_payload_stream;
+use ombracrux_core::split::split_directory_cancellable;
+use ombracrux_core::verify::verify_payload_stream_cancellable;
 
 const IO_BUFFER_BYTES: usize = CHUNK_SIZE + 64;
+const CANCELLED_MESSAGE: &str = "Operation cancelled by user.";
+
+#[derive(Default)]
+struct OperationControl {
+    inner: Arc<OperationControlInner>,
+}
+
+#[derive(Default)]
+struct OperationControlInner {
+    next_id: AtomicU64,
+    active: Mutex<Option<ActiveOperation>>,
+}
+
+struct ActiveOperation {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// RAII token for an active Split / Verify / Restore job.
+/// Guarantees that finishing, erroring, or panicking releases the slot
+/// only if this operation's ID still owns it, preventing cancel-vs-start races.
+struct OperationLease {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    inner: Arc<OperationControlInner>,
+}
+
+impl OperationControl {
+    fn begin(&self) -> Result<OperationLease, String> {
+        let mut guard = self
+            .inner
+            .active
+            .lock()
+            .map_err(|_| "Operation state lock was poisoned.".to_string())?;
+
+        if guard.is_some() {
+            return Err("Another operation is already in progress.".to_string());
+        }
+
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        *guard = Some(ActiveOperation {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+
+        Ok(OperationLease {
+            id,
+            cancel,
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    fn request_cancel(&self) -> Result<bool, String> {
+        let guard = self
+            .inner
+            .active
+            .lock()
+            .map_err(|_| "Operation state lock was poisoned.".to_string())?;
+
+        if let Some(op) = guard.as_ref() {
+            op.cancel.store(true, Ordering::Relaxed);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+impl OperationLease {
+    fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for OperationLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.active.lock()
+            && guard.as_ref().is_some_and(|op| op.id == self.id)
+        {
+            *guard = None;
+        }
+    }
+}
 
 #[derive(Clone, serde::Serialize)]
 struct ProgressPayload {
@@ -74,217 +167,6 @@ struct HygieneCleanPayload {
     skipped_count: usize,
 }
 
-/// Uses symlink_metadata so broken symlinks also count as existing paths.
-fn path_entry_exists(path: &Path) -> IoResult<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn reject_symlink_ancestors(input_dir: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(input_dir)
-        .map_err(|error| format!("Cannot inspect source directory: {error}"))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Symlinks are not currently supported as the source directory: {}",
-            input_dir.display()
-        ));
-    }
-    if !meta.is_dir() {
-        return Err("The source path must be an existing directory".to_string());
-    }
-    Ok(())
-}
-
-fn is_partial_share_name(name: &str) -> bool {
-    name.starts_with(".ombracrux-") && name.ends_with(".partial")
-}
-
-fn is_restore_staging_name(name: &str) -> bool {
-    name.starts_with(".ombracrx-restore-") && name.ends_with(".tmp")
-}
-
-fn measure_dir_no_symlinks(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            total = total.saturating_add(measure_dir_no_symlinks(&entry.path()));
-        } else if ft.is_file() {
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-
-    total
-}
-
-fn remove_dir_no_symlinks(dir: &Path) -> IoResult<()> {
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Refusing to traverse non-directory or symlink during hygiene cleanup",
-        ));
-    }
-
-    for entry_res in fs::read_dir(dir)? {
-        let entry = entry_res?;
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        if ft.is_symlink() || ft.is_file() {
-            fs::remove_file(&path)?;
-        } else if ft.is_dir() {
-            remove_dir_no_symlinks(&path)?;
-        } else {
-            let _ = fs::remove_file(&path);
-        }
-    }
-
-    fs::remove_dir(dir)
-}
-
-fn scan_hygiene_dir(target_dir: &Path) -> Result<HygieneScanPayload, String> {
-    let root_meta = fs::symlink_metadata(target_dir)
-        .map_err(|error| format!("Cannot inspect target folder: {error}"))?;
-    if root_meta.file_type().is_symlink() {
-        return Err("Symlinked folders are not supported for hygiene scanning.".to_string());
-    }
-    if !root_meta.is_dir() {
-        return Err("Selected hygiene target must be an existing directory.".to_string());
-    }
-
-    let entries =
-        fs::read_dir(target_dir).map_err(|error| format!("Cannot read target folder: {error}"))?;
-
-    let mut artifacts = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for entry_res in entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-
-        if ft.is_file() && is_partial_share_name(&name) {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            total_bytes = total_bytes.saturating_add(size);
-            artifacts.push(HygieneArtifact {
-                name,
-                kind: "partial_share".to_string(),
-                size_bytes: size,
-            });
-        } else if ft.is_dir() && is_restore_staging_name(&name) {
-            let size = measure_dir_no_symlinks(&path);
-            total_bytes = total_bytes.saturating_add(size);
-            artifacts.push(HygieneArtifact {
-                name,
-                kind: "restore_staging".to_string(),
-                size_bytes: size,
-            });
-        }
-    }
-
-    artifacts.sort_by(|a, b| a.name.cmp(&b.name));
-
-    Ok(HygieneScanPayload {
-        target_dir: target_dir.to_string_lossy().into_owned(),
-        artifacts,
-        total_bytes,
-    })
-}
-
-fn clean_hygiene_dir(target_dir: &Path) -> Result<HygieneCleanPayload, String> {
-    let root_meta = fs::symlink_metadata(target_dir)
-        .map_err(|error| format!("Cannot inspect target folder: {error}"))?;
-    if root_meta.file_type().is_symlink() {
-        return Err("Symlinked folders are not supported for hygiene cleanup.".to_string());
-    }
-    if !root_meta.is_dir() {
-        return Err("Selected hygiene target must be an existing directory.".to_string());
-    }
-
-    let entries =
-        fs::read_dir(target_dir).map_err(|error| format!("Cannot read target folder: {error}"))?;
-
-    let mut removed_count = 0usize;
-    let mut reclaimed_bytes = 0u64;
-    let mut skipped_count = 0usize;
-
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-
-        let is_partial = is_partial_share_name(&name);
-        let is_staging = is_restore_staging_name(&name);
-        if !is_partial && !is_staging {
-            continue;
-        }
-
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            skipped_count += 1;
-            continue;
-        };
-
-        if meta.file_type().is_symlink() {
-            skipped_count += 1;
-            continue;
-        }
-
-        if is_partial && meta.file_type().is_file() {
-            let size = meta.len();
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    removed_count += 1;
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(size);
-                }
-                Err(_) => skipped_count += 1,
-            }
-        } else if is_staging && meta.is_dir() {
-            let size = measure_dir_no_symlinks(&path);
-            match remove_dir_no_symlinks(&path) {
-                Ok(()) => {
-                    removed_count += 1;
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(size);
-                }
-                Err(_) => skipped_count += 1,
-            }
-        } else {
-            skipped_count += 1;
-        }
-    }
-
-    Ok(HygieneCleanPayload {
-        removed_count,
-        reclaimed_bytes,
-        skipped_count,
-    })
-}
-
 /// Canonicalize both directories, reject output inside the source tree,
 /// and perform a single unified preflight scan via `ombracrux_core::preflight`.
 fn validate_split_paths(
@@ -294,12 +176,15 @@ fn validate_split_paths(
     cipher_suite: CipherSuite,
 ) -> Result<(PathBuf, PathBuf, PreflightReport), String> {
     let raw_source = Path::new(input_dir);
-    reject_symlink_ancestors(raw_source)?;
+    ensure_real_directory(raw_source, "source directory").map_err(|e| e.to_string())?;
+
+    let raw_output = Path::new(output_dir);
+    ensure_real_directory(raw_output, "output directory").map_err(|e| e.to_string())?;
 
     let source_path = fs::canonicalize(raw_source)
         .map_err(|error| format!("Cannot resolve source directory: {error}"))?;
 
-    let output_path = fs::canonicalize(output_dir)
+    let output_path = fs::canonicalize(raw_output)
         .map_err(|error| format!("Cannot resolve output directory: {error}"))?;
 
     if !source_path.is_dir() {
@@ -346,17 +231,44 @@ fn query_available_space(output_dir: &Option<String>) -> Option<u64> {
 }
 
 #[tauri::command]
+fn cancel_operation(state: State<'_, OperationControl>) -> Result<bool, String> {
+    state.request_cancel()
+}
+
+#[tauri::command]
 async fn scan_hygiene(target_dir: String) -> Result<HygieneScanPayload, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_hygiene_dir(Path::new(&target_dir)))
-        .await
-        .map_err(|error| format!("Hygiene scan task failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = scan_hygiene_dir(Path::new(&target_dir)).map_err(|e| e.to_string())?;
+        Ok(HygieneScanPayload {
+            target_dir: report.target_dir.to_string_lossy().into_owned(),
+            artifacts: report
+                .artifacts
+                .into_iter()
+                .map(|item| HygieneArtifact {
+                    name: item.name,
+                    kind: item.kind.as_str().to_string(),
+                    size_bytes: item.size_bytes,
+                })
+                .collect(),
+            total_bytes: report.total_bytes,
+        })
+    })
+    .await
+    .map_err(|error| format!("Hygiene scan task failed: {error}"))?
 }
 
 #[tauri::command]
 async fn clean_hygiene(target_dir: String) -> Result<HygieneCleanPayload, String> {
-    tauri::async_runtime::spawn_blocking(move || clean_hygiene_dir(Path::new(&target_dir)))
-        .await
-        .map_err(|error| format!("Hygiene cleanup task failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = clean_hygiene_dir(Path::new(&target_dir)).map_err(|e| e.to_string())?;
+        Ok(HygieneCleanPayload {
+            removed_count: report.removed_count,
+            reclaimed_bytes: report.reclaimed_bytes,
+            skipped_count: report.skipped_count,
+        })
+    })
+    .await
+    .map_err(|error| format!("Hygiene cleanup task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -386,7 +298,7 @@ async fn preview_split(
 
     tauri::async_runtime::spawn_blocking(move || {
         let raw_source = Path::new(&input_dir);
-        reject_symlink_ancestors(raw_source)?;
+        ensure_real_directory(raw_source, "source directory").map_err(|e| e.to_string())?;
 
         let source_path = fs::canonicalize(raw_source)
             .map_err(|error| format!("Cannot resolve source directory: {error}"))?;
@@ -639,6 +551,7 @@ struct ProgressWriter<'a> {
     start_time: Instant,
     last_emit: Instant,
     event_name: &'static str,
+    sync_announced: bool,
 }
 
 impl Write for ProgressWriter<'_> {
@@ -661,6 +574,12 @@ impl Write for ProgressWriter<'_> {
     }
 
     fn flush(&mut self) -> IoResult<()> {
+        if !self.sync_announced {
+            self.sync_announced = true;
+            if let Some(app) = self.app {
+                let _ = app.emit("status-msg", "Syncing shares to disk...");
+            }
+        }
         self.inner.flush()?;
         self.inner.get_ref().sync_all()
     }
@@ -742,7 +661,8 @@ fn emit_progress(
 
 /// Attempts payload restoration across all authenticated shares in order,
 /// failing over to the next share ONLY when a share's payload/archive stream
-/// is corrupted or unreadable, and aborting immediately on destination errors.
+/// is corrupted or unreadable, and aborting immediately on destination errors
+/// or explicit user cancellation.
 #[allow(clippy::too_many_arguments)]
 fn restore_with_failover(
     app: Option<&AppHandle>,
@@ -753,7 +673,12 @@ fn restore_with_failover(
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     target_dest: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(PathBuf, u8, usize), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED_MESSAGE.to_string());
+    }
+
     let dest_meta = fs::metadata(target_dest)
         .map_err(|error| format!("Cannot access destination folder: {error}"))?;
     if !dest_meta.is_dir() {
@@ -763,17 +688,21 @@ fn restore_with_failover(
     let mut failure_reasons = Vec::new();
 
     for (attempt_idx, (path, header)) in share_paths.iter().zip(headers.iter()).enumerate() {
-        if attempt_idx > 0 {
-            if let Some(app_handle) = app {
-                let _ = app_handle.emit(
-                    "status-msg",
-                    format!(
-                        "Share #{} payload failed; failing over to Share #{}...",
-                        headers[attempt_idx - 1].share_index,
-                        header.share_index
-                    ),
-                );
-            }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MESSAGE.to_string());
+        }
+
+        if attempt_idx > 0
+            && let Some(app_handle) = app
+        {
+            let _ = app_handle.emit(
+                "status-msg",
+                format!(
+                    "Share #{} payload failed; failing over to Share #{}...",
+                    headers[attempt_idx - 1].share_index,
+                    header.share_index
+                ),
+            );
         }
 
         let file_meta = match fs::metadata(path) {
@@ -832,18 +761,22 @@ fn restore_with_failover(
         };
         let buffered_reader = BufReader::with_capacity(IO_BUFFER_BYTES, progress_reader);
 
-        match restore_pipeline_classified(
+        match restore_pipeline_classified_cancellable(
             buffered_reader,
             cipher_suite,
             master_key,
             bundle_id,
             base_nonce_prefix,
             target_dest,
+            cancel,
         ) {
             Ok(restored_path) => {
                 return Ok((restored_path, header.share_index, attempt_idx));
             }
             Err(error) => {
+                if error.is_cancelled() {
+                    return Err(CANCELLED_MESSAGE.to_string());
+                }
                 if !error.is_recoverable_with_another_share() {
                     return Err(format!("Restoration failed: {error}"));
                 }
@@ -863,6 +796,7 @@ fn restore_with_failover(
 #[allow(clippy::too_many_arguments)]
 async fn split_action(
     app: AppHandle,
+    state: State<'_, OperationControl>,
     input_dir: String,
     vault_name: String,
     output_dir: String,
@@ -883,21 +817,31 @@ async fn split_action(
     }
 
     let suite = CipherSuite::from_code(&cipher_suite).map_err(|error| error.to_string())?;
+    let lease = state.begin()?;
 
     tauri::async_runtime::spawn_blocking(move || {
+        let cancel = lease.cancel_token();
+
+        if lease.is_cancelled() {
+            return Err(CANCELLED_MESSAGE.to_string());
+        }
+
         // Single unified directory scan and path validation.
         let (input_path, output_path, report) =
             validate_split_paths(&input_dir, &output_dir, total_shares, suite)?;
 
-        if let Ok(avail) = available_space(&output_path) {
-            if report.estimated_total_output_bytes > avail {
+        if lease.is_cancelled() {
+            return Err(CANCELLED_MESSAGE.to_string());
+        }
+
+        if let Ok(avail) = available_space(&output_path)
+            && report.estimated_total_output_bytes > avail {
                 return Err(format!(
                     "Insufficient disk space on destination drive: requires ~{:.1} GB, but only {:.1} GB is available.",
                     report.estimated_total_output_bytes as f64 / 1_073_741_824.0,
                     avail as f64 / 1_073_741_824.0
                 ));
             }
-        }
 
         let _ = app.emit(
             "status-msg",
@@ -950,11 +894,29 @@ async fn split_action(
                 start_time,
                 last_emit: Instant::now(),
                 event_name: "split-progress",
+                sync_announced: false,
             });
         }
 
-        split_directory(&input_path, output_files, threshold, total_shares, suite)
-            .map_err(|error| format!("Encryption failed: {error}"))?;
+        split_directory_cancellable(
+            &input_path,
+            output_files,
+            threshold,
+            total_shares,
+            suite,
+            Arc::clone(&cancel),
+        )
+        .map_err(|error| {
+            if lease.is_cancelled() {
+                CANCELLED_MESSAGE.to_string()
+            } else {
+                format!("Encryption failed: {error}")
+            }
+        })?;
+
+        if lease.is_cancelled() {
+            return Err(CANCELLED_MESSAGE.to_string());
+        }
 
         let _ = app.emit("status-msg", "Committing finalized shares...");
         transaction.commit()?;
@@ -966,7 +928,7 @@ async fn split_action(
             output_path.display()
         );
 
-        if export_manifest {
+        if export_manifest && !lease.is_cancelled() {
             let _ = app.emit(
                 "status-msg",
                 "Streaming SHA-256 checksums for recovery manifest & card...",
@@ -1015,12 +977,19 @@ async fn split_action(
 }
 
 #[tauri::command]
-async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<String, String> {
+async fn verify_action(
+    app: AppHandle,
+    state: State<'_, OperationControl>,
+    share_paths: Vec<String>,
+) -> Result<String, String> {
     if share_paths.is_empty() {
         return Err("No shares provided for verification.".to_string());
     }
 
+    let lease = state.begin()?;
+
     tauri::async_runtime::spawn_blocking(move || {
+        let cancel = lease.cancel_token();
         let _ = app.emit(
             "status-msg",
             "Reconstructing key & authenticating share headers...",
@@ -1038,6 +1007,10 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
         let mut total_bytes_all_shares = 0u64;
 
         for (index, path) in share_paths.iter().enumerate() {
+            if lease.is_cancelled() {
+                return Err(CANCELLED_MESSAGE.to_string());
+            }
+
             let metadata = fs::metadata(path)
                 .map_err(|error| format!("Cannot inspect share {path}: {error}"))?;
             total_bytes_all_shares = total_bytes_all_shares
@@ -1106,6 +1079,10 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
         let mut last_report = None;
 
         for (i, path) in share_paths.iter().enumerate() {
+            if lease.is_cancelled() {
+                return Err(CANCELLED_MESSAGE.to_string());
+            }
+
             let _ = app.emit(
                 "status-msg",
                 format!(
@@ -1131,18 +1108,23 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
             };
             let mut buffered = BufReader::with_capacity(IO_BUFFER_BYTES, reader);
 
-            let report = verify_payload_stream(
+            let report = verify_payload_stream_cancellable(
                 &mut buffered,
                 cipher_suite,
                 &master_key,
                 bundle_id,
                 base_nonce_prefix,
+                &cancel,
             )
             .map_err(|error| {
-                format!(
-                    "Share #{} ({path}) failed payload verification: {error}",
-                    header.share_index
-                )
+                if lease.is_cancelled() {
+                    CANCELLED_MESSAGE.to_string()
+                } else {
+                    format!(
+                        "Share #{} ({path}) failed payload verification: {error}",
+                        header.share_index
+                    )
+                }
             })?;
 
             let inner_reader = buffered.into_inner();
@@ -1181,6 +1163,7 @@ async fn verify_action(app: AppHandle, share_paths: Vec<String>) -> Result<Strin
 #[tauri::command]
 async fn restore_action(
     app: AppHandle,
+    state: State<'_, OperationControl>,
     share_paths: Vec<String>,
     output_dir: String,
 ) -> Result<String, String> {
@@ -1188,7 +1171,10 @@ async fn restore_action(
         return Err("No shares provided for restoration.".to_string());
     }
 
+    let lease = state.begin()?;
+
     tauri::async_runtime::spawn_blocking(move || {
+        let cancel = lease.cancel_token();
         let _ = app.emit("status-msg", "Authenticating headers & decrypting stream...");
 
         let mut key_share_data = Vec::new();
@@ -1202,6 +1188,10 @@ async fn restore_action(
         let mut expected_total_shares = 0u8;
 
         for (index, path) in share_paths.iter().enumerate() {
+            if lease.is_cancelled() {
+                return Err(CANCELLED_MESSAGE.to_string());
+            }
+
             let mut file = File::open(path)
                 .map_err(|error| format!("Failed to open share {path}: {error}"))?;
 
@@ -1268,6 +1258,7 @@ async fn restore_action(
             bundle_id,
             base_nonce_prefix,
             target_dest,
+            &cancel,
         )?;
 
         let _ = app.emit(
@@ -1301,9 +1292,11 @@ async fn restore_action(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(OperationControl::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            cancel_operation,
             scan_hygiene,
             clean_hygiene,
             preview_split,
@@ -1320,6 +1313,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ombracrux_core::split::split_directory;
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -1328,6 +1322,23 @@ mod tests {
         CipherSuite::Aes256GcmSiv,
         CipherSuite::CascadedXChaChaAes256GcmSiv,
     ];
+
+    #[test]
+    fn operation_control_prevents_concurrent_runs_and_releases_on_drop() {
+        let control = OperationControl::default();
+        assert!(!control.request_cancel().unwrap());
+
+        let lease = control.begin().unwrap();
+        assert!(control.begin().is_err());
+
+        assert!(control.request_cancel().unwrap());
+        assert!(lease.is_cancelled());
+
+        drop(lease);
+
+        let next_lease = control.begin().unwrap();
+        assert!(!next_lease.is_cancelled());
+    }
 
     #[test]
     fn rejects_output_inside_source_directory() {
@@ -1458,64 +1469,59 @@ mod tests {
     }
 
     #[test]
-    fn hygiene_scan_and_clean_only_removes_ombracrux_temp_artifacts() {
+    fn restore_aborts_immediately_without_failover_when_cancelled() {
+        let suite = CipherSuite::XChaCha20Poly1305;
         let temp = tempdir().unwrap();
-        let dir = temp.path();
+        let src = temp.path().join("src");
+        let shares_dir = temp.path().join("shares");
+        let restore_dir = temp.path().join("restored");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&shares_dir).unwrap();
+        fs::create_dir_all(&restore_dir).unwrap();
+        fs::write(src.join("data.txt"), b"cancel test").unwrap();
 
-        // Legitimate user files & completed shares must remain untouched.
-        let good_share = dir.join("Vault.part1.ombracrx");
-        let user_file = dir.join("notes.txt");
-        let user_dir = dir.join("my_folder");
-        fs::write(&good_share, b"valid encrypted share").unwrap();
-        fs::write(&user_file, b"important user notes").unwrap();
-        fs::create_dir(&user_dir).unwrap();
-        fs::write(user_dir.join("keep.dat"), b"keep").unwrap();
+        let share_paths_buf: Vec<PathBuf> = (1..=2)
+            .map(|i| shares_dir.join(format!("Vault.part{i}.ombracrx")))
+            .collect();
+        let files: Vec<File> = share_paths_buf
+            .iter()
+            .map(|p| File::create(p).unwrap())
+            .collect();
 
-        // Orphaned Ombracrux crash artifacts to be detected and cleaned.
-        let orphan_partial = dir.join(".ombracrux-abc123.partial");
-        let orphan_staging = dir.join(".ombracrx-restore-deadbeef.tmp");
-        fs::write(&orphan_partial, vec![0u8; 512]).unwrap();
-        fs::create_dir(&orphan_staging).unwrap();
-        fs::write(orphan_staging.join("partial_plain.txt"), vec![1u8; 1024]).unwrap();
+        split_directory(&src, files, 2, 2, suite).unwrap();
 
-        let scan = scan_hygiene_dir(dir).unwrap();
-        assert_eq!(scan.artifacts.len(), 2);
-        assert_eq!(scan.total_bytes, 1536);
+        let share_strings: Vec<String> = share_paths_buf
+            .iter()
+            .map(|p| p.to_str().unwrap().to_string())
+            .collect();
 
-        let clean = clean_hygiene_dir(dir).unwrap();
-        assert_eq!(clean.removed_count, 2);
-        assert_eq!(clean.reclaimed_bytes, 1536);
-        assert_eq!(clean.skipped_count, 0);
+        let mut headers = Vec::new();
+        let mut key_shares = Vec::new();
+        for path in &share_paths_buf {
+            let mut f = File::open(path).unwrap();
+            let h = ShareHeader::read_from(&mut f).unwrap();
+            key_shares.push(h.ssss_share_data.clone());
+            headers.push(h);
+        }
 
-        assert!(!orphan_partial.exists());
-        assert!(!orphan_staging.exists());
-        assert!(good_share.exists());
-        assert!(user_file.exists());
-        assert!(user_dir.join("keep.dat").exists());
-    }
+        let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+        let cancel = AtomicBool::new(true);
 
-    #[cfg(unix)]
-    #[test]
-    fn hygiene_skips_symlinks_masquerading_as_temp_artifacts() {
-        use std::os::unix::fs::symlink;
+        let err = restore_with_failover(
+            None,
+            &share_strings,
+            &headers,
+            suite,
+            &master_key,
+            headers[0].bundle_id,
+            headers[0].base_nonce_prefix,
+            &restore_dir,
+            &cancel,
+        )
+        .unwrap_err();
 
-        let temp = tempdir().unwrap();
-        let dir = temp.path().join("scan_target");
-        let outside = temp.path().join("outside_secret.txt");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(&outside, b"must never be deleted").unwrap();
-
-        let fake_partial = dir.join(".ombracrux-symlink.partial");
-        symlink(&outside, &fake_partial).unwrap();
-
-        let scan = scan_hygiene_dir(&dir).unwrap();
-        assert!(scan.artifacts.is_empty());
-
-        let clean = clean_hygiene_dir(&dir).unwrap();
-        assert_eq!(clean.removed_count, 0);
-        assert_eq!(clean.skipped_count, 1);
-        assert!(outside.exists());
-        assert!(fs::symlink_metadata(&fake_partial).is_ok());
+        assert_eq!(err, CANCELLED_MESSAGE);
+        assert_eq!(fs::read_dir(&restore_dir).unwrap().count(), 0);
     }
 
     #[test]
@@ -1540,7 +1546,6 @@ mod tests {
 
             split_directory(&src, files, 2, 2, suite).unwrap();
 
-            // Corrupt the encrypted payload body of Share #1 while leaving its header intact
             let mut share1_bytes = fs::read(&share_paths_buf[0]).unwrap();
             let last_idx = share1_bytes.len() - 5;
             share1_bytes[last_idx] ^= 0xFF;
@@ -1566,6 +1571,7 @@ mod tests {
                 h.verify_auth(&master_key).unwrap();
             }
 
+            let cancel = AtomicBool::new(false);
             let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
                 None,
                 &share_strings,
@@ -1575,6 +1581,7 @@ mod tests {
                 headers[0].bundle_id,
                 headers[0].base_nonce_prefix,
                 &restore_dir,
+                &cancel,
             )
             .unwrap();
 
@@ -1609,12 +1616,10 @@ mod tests {
 
             split_directory(&src, files, 2, 3, suite).unwrap();
 
-            // 1. Truncate Share #1's payload stream
             let mut s1 = fs::read(&share_paths_buf[0]).unwrap();
             s1.truncate(s1.len() - 25);
             fs::write(&share_paths_buf[0], &s1).unwrap();
 
-            // 2. Corrupt a ciphertext byte in Share #2
             let mut s2 = fs::read(&share_paths_buf[1]).unwrap();
             let idx = s2.len() - 6;
             s2[idx] ^= 0xAA;
@@ -1635,6 +1640,7 @@ mod tests {
             }
 
             let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+            let cancel = AtomicBool::new(false);
 
             let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
                 None,
@@ -1645,6 +1651,7 @@ mod tests {
                 headers[0].bundle_id,
                 headers[0].base_nonce_prefix,
                 &restore_dir,
+                &cancel,
             )
             .unwrap();
 
@@ -1702,6 +1709,7 @@ mod tests {
         }
 
         let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+        let cancel = AtomicBool::new(false);
 
         let err = restore_with_failover(
             None,
@@ -1712,6 +1720,7 @@ mod tests {
             headers[0].bundle_id,
             headers[0].base_nonce_prefix,
             &restore_dir,
+            &cancel,
         )
         .unwrap_err();
 
@@ -1759,6 +1768,7 @@ mod tests {
         }
 
         let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+        let cancel = AtomicBool::new(false);
 
         fs::set_permissions(&readonly_dest, fs::Permissions::from_mode(0o555)).unwrap();
 
@@ -1771,6 +1781,7 @@ mod tests {
             headers[0].bundle_id,
             headers[0].base_nonce_prefix,
             &readonly_dest,
+            &cancel,
         )
         .unwrap_err();
 

@@ -1,7 +1,13 @@
-use std::fs::{self, File};
+use crate::fs_guard::{
+    is_symlink_or_reparse, open_verified_regular_file, read_verified_directory_entries,
+};
+
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread;
 
 const CHANNEL_CAPACITY: usize = 2;
@@ -10,6 +16,7 @@ const CHANNEL_CAPACITY: usize = 2;
 pub enum ArchiveMessage {
     Chunk(Vec<u8>),
     End,
+    Cancelled,
     Error(String),
 }
 
@@ -22,20 +29,42 @@ pub struct ChannelWriter {
     sender: SyncSender<ArchiveMessage>,
     buffer: Vec<u8>,
     chunk_size: usize,
+    cancel: Arc<AtomicBool>,
 }
 
 impl ChannelWriter {
     pub fn new(sender: SyncSender<ArchiveMessage>, chunk_size: usize) -> Self {
+        Self::new_cancellable(sender, chunk_size, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn new_cancellable(
+        sender: SyncSender<ArchiveMessage>,
+        chunk_size: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         let chunk_size = chunk_size.max(1);
 
         Self {
             sender,
             buffer: Vec::with_capacity(chunk_size),
             chunk_size,
+            cancel,
         }
     }
 
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        Ok(())
+    }
+
     fn send_buffer(&mut self) -> io::Result<()> {
+        self.check_cancelled()?;
+
         if self.buffer.is_empty() {
             return Ok(());
         }
@@ -43,19 +72,25 @@ impl ChannelWriter {
         let chunk = std::mem::replace(&mut self.buffer, Vec::with_capacity(self.chunk_size));
 
         self.sender.send(ArchiveMessage::Chunk(chunk)).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "Encryption consumer stopped before archiving completed",
-            )
+            if self.cancel.load(Ordering::Relaxed) {
+                io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+            } else {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Encryption consumer stopped before archiving completed",
+                )
+            }
         })
     }
 }
 
 impl Write for ChannelWriter {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.check_cancelled()?;
         let mut consumed = 0;
 
         while consumed < input.len() {
+            self.check_cancelled()?;
             let available = self.chunk_size - self.buffer.len();
             let count = available.min(input.len() - consumed);
 
@@ -77,224 +112,29 @@ impl Write for ChannelWriter {
     }
 }
 
-#[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0o400000
-    }
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
-}
-
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-
-fn open_verified_regular_file(path: &Path) -> io::Result<File> {
-    let sym_meta = fs::symlink_metadata(path)?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Symlinks are not currently supported in source directories: {}",
-                path.display()
-            ),
-        ));
-    }
-    if !sym_meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Unsupported filesystem entry in source directory: {}",
-                path.display()
-            ),
-        ));
-    }
-
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc_o_nofollow())
-            .open(path)?
-    };
-
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?
-    };
-
-    #[cfg(not(any(unix, windows)))]
-    let file = File::open(path)?;
-
-    let open_meta = file.metadata()?;
-
-    if open_meta.file_type().is_symlink() || !open_meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Source entry changed to a non-regular file during archiving: {}",
-                path.display()
-            ),
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if sym_meta.dev() != open_meta.dev() || sym_meta.ino() != open_meta.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Detected concurrent file replacement during archiving: {}",
-                    path.display()
-                ),
-            ));
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        let is_reparse = (open_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        if is_reparse
-            || sym_meta.creation_time() != open_meta.creation_time()
-            || sym_meta.last_write_time() != open_meta.last_write_time()
-            || sym_meta.file_size() != open_meta.file_size()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Detected concurrent file or reparse-point replacement during archiving: {}",
-                    path.display()
-                ),
-            ));
-        }
-    }
-
-    Ok(file)
-}
-
-fn read_verified_directory_entries(current_dir: &Path) -> io::Result<Vec<fs::DirEntry>> {
-    let pre_meta = fs::symlink_metadata(current_dir)?;
-    if pre_meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Symlinks are not currently supported in source directories: {}",
-                current_dir.display()
-            ),
-        ));
-    }
-    if !pre_meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Expected a directory in source tree: {}",
-                current_dir.display()
-            ),
-        ));
-    }
-
-    #[cfg(unix)]
-    let dir_handle = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc_o_nofollow())
-            .open(current_dir)?
-    };
-
-    #[cfg(windows)]
-    let dir_handle = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(current_dir)?
-    };
-
-    let mut entries: Vec<fs::DirEntry> =
-        fs::read_dir(current_dir)?.collect::<io::Result<Vec<_>>>()?;
-
-    let post_meta = fs::symlink_metadata(current_dir)?;
-    if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Detected concurrent directory replacement during archiving: {}",
-                current_dir.display()
-            ),
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let handle_meta = dir_handle.metadata()?;
-        if !handle_meta.is_dir()
-            || pre_meta.dev() != handle_meta.dev()
-            || pre_meta.ino() != handle_meta.ino()
-            || post_meta.dev() != handle_meta.dev()
-            || post_meta.ino() != handle_meta.ino()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Detected concurrent directory inode change during archiving: {}",
-                    current_dir.display()
-                ),
-            ));
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        let handle_meta = dir_handle.metadata()?;
-        let is_reparse = (handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        if is_reparse
-            || !handle_meta.is_dir()
-            || pre_meta.creation_time() != handle_meta.creation_time()
-            || post_meta.creation_time() != handle_meta.creation_time()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Detected concurrent directory or reparse-point change during archiving: {}",
-                    current_dir.display()
-                ),
-            ));
-        }
-    }
-
-    entries.sort_by_key(|entry| entry.file_name());
-    Ok(entries)
-}
-
 fn append_directory_no_symlinks<W: Write>(
     archive: &mut tar::Builder<W>,
     root_dir: &Path,
     current_dir: &Path,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Operation cancelled by user",
+        ));
+    }
+
     let entries = read_verified_directory_entries(current_dir)?;
 
     for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+
         let entry_path = entry.path();
         let file_type = entry.file_type()?;
 
@@ -314,7 +154,16 @@ fn append_directory_no_symlinks<W: Write>(
 
         if file_type.is_dir() {
             let sub_meta = fs::symlink_metadata(&entry_path)?;
-            if sub_meta.file_type().is_symlink() || !sub_meta.is_dir() {
+            if is_symlink_or_reparse(&sub_meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Symlinks are not currently supported in source directories: {}",
+                        entry_path.display()
+                    ),
+                ));
+            }
+            if !sub_meta.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -324,7 +173,7 @@ fn append_directory_no_symlinks<W: Write>(
                 ));
             }
             archive.append_dir(rel_path, &entry_path)?;
-            append_directory_no_symlinks(archive, root_dir, &entry_path)?;
+            append_directory_no_symlinks(archive, root_dir, &entry_path, cancel)?;
         } else if file_type.is_file() {
             let mut file = open_verified_regular_file(&entry_path)?;
             archive.append_file(rel_path, &mut file)?;
@@ -342,44 +191,62 @@ fn append_directory_no_symlinks<W: Write>(
     Ok(())
 }
 
-/// Builds a TAR archive directly into a bounded in-memory channel.
+/// Builds a TAR archive directly into a bounded in-memory channel with
+/// cooperative cancellation support.
 ///
 /// No plaintext TAR file is created on disk, and symbolic links are
 /// strictly rejected during traversal. The receiver must require an
 /// explicit End message; channel disconnection alone is never
 /// considered successful completion.
-pub fn stream_directory_to_memory(src_dir: &Path, chunk_size: usize) -> Receiver<ArchiveMessage> {
+pub fn stream_directory_to_memory_cancellable(
+    src_dir: &Path,
+    chunk_size: usize,
+    cancel: Arc<AtomicBool>,
+) -> Receiver<ArchiveMessage> {
     let (tx, rx) = sync_channel::<ArchiveMessage>(CHANNEL_CAPACITY);
     let status_tx = tx.clone();
     let src_dir = src_dir.to_path_buf();
     let chunk_size = chunk_size.max(1);
 
     thread::spawn(move || {
-        let writer = ChannelWriter::new(tx, chunk_size);
+        let writer = ChannelWriter::new_cancellable(tx, chunk_size, Arc::clone(&cancel));
         let mut archive = tar::Builder::new(writer);
         archive.follow_symlinks(false);
 
-        if let Err(error) = append_directory_no_symlinks(&mut archive, &src_dir, &src_dir) {
-            let _ = status_tx.send(ArchiveMessage::Error(format!(
-                "Failed to archive directory: {error}"
-            )));
+        if let Err(error) = append_directory_no_symlinks(&mut archive, &src_dir, &src_dir, &cancel)
+        {
+            if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+                let _ = status_tx.send(ArchiveMessage::Cancelled);
+            } else {
+                let _ = status_tx.send(ArchiveMessage::Error(format!(
+                    "Failed to archive directory: {error}"
+                )));
+            }
             return;
         }
 
         let mut writer = match archive.into_inner() {
             Ok(writer) => writer,
             Err(error) => {
-                let _ = status_tx.send(ArchiveMessage::Error(format!(
-                    "Failed to finish TAR archive: {error}"
-                )));
+                if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+                    let _ = status_tx.send(ArchiveMessage::Cancelled);
+                } else {
+                    let _ = status_tx.send(ArchiveMessage::Error(format!(
+                        "Failed to finish TAR archive: {error}"
+                    )));
+                }
                 return;
             }
         };
 
         if let Err(error) = writer.flush() {
-            let _ = status_tx.send(ArchiveMessage::Error(format!(
-                "Failed to flush TAR stream: {error}"
-            )));
+            if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+                let _ = status_tx.send(ArchiveMessage::Cancelled);
+            } else {
+                let _ = status_tx.send(ArchiveMessage::Error(format!(
+                    "Failed to flush TAR stream: {error}"
+                )));
+            }
             return;
         }
 
@@ -391,10 +258,50 @@ pub fn stream_directory_to_memory(src_dir: &Path, chunk_size: usize) -> Receiver
     rx
 }
 
+/// Builds a TAR archive directly into a bounded in-memory channel.
+///
+/// No plaintext TAR file is created on disk, and symbolic links are
+/// strictly rejected during traversal. The receiver must require an
+/// explicit End message; channel disconnection alone is never
+/// considered successful completion.
+pub fn stream_directory_to_memory(src_dir: &Path, chunk_size: usize) -> Receiver<ArchiveMessage> {
+    stream_directory_to_memory_cancellable(src_dir, chunk_size, Arc::new(AtomicBool::new(false)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn archive_stream_stops_promptly_when_cancelled() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("data.bin"), vec![42u8; 64 * 1024]).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let rx = stream_directory_to_memory_cancellable(&source, 16 * 1024, cancel);
+
+        let mut saw_cancelled = false;
+        let mut saw_end = false;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ArchiveMessage::Cancelled => {
+                    saw_cancelled = true;
+                    break;
+                }
+                ArchiveMessage::End => {
+                    saw_end = true;
+                    break;
+                }
+                ArchiveMessage::Chunk(_) | ArchiveMessage::Error(_) => {}
+            }
+        }
+
+        assert!(saw_cancelled);
+        assert!(!saw_end);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -426,7 +333,7 @@ mod tests {
                     saw_end = true;
                     break;
                 }
-                ArchiveMessage::Chunk(_) => {}
+                ArchiveMessage::Chunk(_) | ArchiveMessage::Cancelled => {}
             }
         }
 

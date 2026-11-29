@@ -8,6 +8,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rayon::prelude::*;
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 pub const CHUNK_SIZE: usize = 1024 * 1024;
@@ -19,6 +20,10 @@ const LAYER_CASCADE_OUTER: u8 = 0x02;
 
 pub fn parallel_batch_limit() -> usize {
     rayon::current_num_threads().clamp(2, MAX_PARALLEL_BATCH_CHUNKS)
+}
+
+fn cancelled_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
 }
 
 fn derive_xchacha_nonce(prefix: &[u8; 16], chunk_index: u64) -> XNonce {
@@ -40,10 +45,6 @@ fn derive_aes_gcm_siv_nonce(prefix: &[u8; 16], chunk_index: u64) -> AesNonce {
 /// Authenticated data layout (41 bytes):
 /// version(2) | cipher_suite(1) | layer_id(1) | bundle_id(16)
 /// | chunk_index(8) | plaintext_len(4) | total_plaintext_len(8) | is_final(1)
-///
-/// For data chunks, total_plaintext_len is zero and is_final is zero.
-/// For the final record, plaintext_len is zero, total_plaintext_len is populated,
-/// and is_final is one.
 fn construct_aad(
     cipher_suite: CipherSuite,
     layer_id: u8,
@@ -108,8 +109,6 @@ impl StreamCipher {
                 CipherBackend::Aes256GcmSiv(Box::new(cipher))
             }
             CipherSuite::CascadedXChaChaAes256GcmSiv => {
-                // First 256 bits key the inner AES-256-GCM-SIV layer;
-                // second independent 256 bits key the outer XChaCha20-Poly1305 layer.
                 let inner_aes = Aes256GcmSiv::new_from_slice(&master_key[..32]).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -531,7 +530,13 @@ fn flush_encrypted_batch<W: Write>(
     bundle_id: &[u8; 16],
     base_nonce_prefix: &[u8; 16],
     output_shares: &mut [W],
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        pending.clear();
+        return Err(cancelled_io_error());
+    }
+
     if pending.is_empty() {
         return Ok(());
     }
@@ -540,11 +545,17 @@ fn flush_encrypted_batch<W: Write>(
     let encrypted_frames: io::Result<Vec<Vec<u8>>> = batch
         .into_par_iter()
         .map(|(chunk_idx, plaintext)| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled_io_error());
+            }
             cipher.encrypt_chunk(bundle_id, base_nonce_prefix, chunk_idx, &plaintext)
         })
         .collect();
 
     for ciphertext in encrypted_frames? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_io_error());
+        }
         write_frame(output_shares, &ciphertext)?;
     }
 
@@ -552,18 +563,15 @@ fn flush_encrypted_batch<W: Write>(
 }
 
 /// Encrypts the bounded archive stream across CPU cores in ordered batches
-/// and broadcasts each encrypted frame sequentially to all output shares.
-///
-/// A stream is successful only when an explicit ArchiveMessage::End
-/// is received and its authenticated final record is written.
-/// Disconnection or an archive error is a failure.
-pub fn encrypt_pipeline<W: Write>(
+/// with cooperative cancellation support.
+pub fn encrypt_pipeline_cancellable<W: Write>(
     rx: Receiver<ArchiveMessage>,
     mut output_shares: Vec<W>,
     cipher_suite: CipherSuite,
     master_key: &[u8],
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
+    cancel: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if output_shares.is_empty() {
         return Err(io::Error::new(
@@ -581,6 +589,10 @@ pub fn encrypt_pipeline<W: Write>(
     let mut total_plaintext_len: u64 = 0;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_io_error().into());
+        }
+
         match rx.recv() {
             Ok(ArchiveMessage::Chunk(plaintext)) => {
                 if plaintext.is_empty() || plaintext.len() > CHUNK_SIZE {
@@ -615,6 +627,7 @@ pub fn encrypt_pipeline<W: Write>(
                         &bundle_id,
                         &base_nonce_prefix,
                         &mut output_shares,
+                        cancel,
                     )?;
                 }
             }
@@ -626,10 +639,13 @@ pub fn encrypt_pipeline<W: Write>(
                     &bundle_id,
                     &base_nonce_prefix,
                     &mut output_shares,
+                    cancel,
                 )?;
 
-                // The final record authenticates the number of data chunks
-                // and the total plaintext archive length.
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled_io_error().into());
+                }
+
                 let final_ciphertext = cipher.encrypt_final_record(
                     &bundle_id,
                     &base_nonce_prefix,
@@ -641,15 +657,18 @@ pub fn encrypt_pipeline<W: Write>(
                 break;
             }
 
+            Ok(ArchiveMessage::Cancelled) => {
+                return Err(cancelled_io_error().into());
+            }
+
             Ok(ArchiveMessage::Error(message)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Archive creation failed: {message}"),
-                )
-                .into());
+                return Err(io::Error::other(format!("Archive creation failed: {message}")).into());
             }
 
             Err(_) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled_io_error().into());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "Archive producer stopped without an explicit End message",
@@ -660,10 +679,35 @@ pub fn encrypt_pipeline<W: Write>(
     }
 
     for file in output_shares.iter_mut() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_io_error().into());
+        }
         file.flush()?;
     }
 
     Ok(())
+}
+
+/// Encrypts the bounded archive stream across CPU cores in ordered batches
+/// and broadcasts each encrypted frame sequentially to all output shares.
+pub fn encrypt_pipeline<W: Write>(
+    rx: Receiver<ArchiveMessage>,
+    output_shares: Vec<W>,
+    cipher_suite: CipherSuite,
+    master_key: &[u8],
+    bundle_id: [u8; 16],
+    base_nonce_prefix: [u8; 16],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let never_cancel = AtomicBool::new(false);
+    encrypt_pipeline_cancellable(
+        rx,
+        output_shares,
+        cipher_suite,
+        master_key,
+        bundle_id,
+        base_nonce_prefix,
+        &never_cancel,
+    )
 }
 
 #[cfg(test)]
@@ -694,18 +738,15 @@ mod tests {
                 .unwrap();
             assert_eq!(pt.as_slice(), message);
 
-            // Wrong chunk index must fail AAD/nonce verification.
             assert!(cipher
                 .decrypt_chunk(&bundle_id, &nonce_prefix, 1, &ct)
                 .is_err());
 
-            // Bit flip must fail authentication.
             ct[0] ^= 0x01;
             assert!(cipher
                 .decrypt_chunk(&bundle_id, &nonce_prefix, 0, &ct)
                 .is_err());
 
-            // Final record round-trip and length check.
             let final_ct = cipher
                 .encrypt_final_record(&bundle_id, &nonce_prefix, 1, message.len() as u64)
                 .unwrap();

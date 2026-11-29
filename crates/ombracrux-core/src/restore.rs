@@ -1,8 +1,8 @@
 use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
 use crate::format::CipherSuite;
+use crate::fs_guard::{create_private_staging_dir, path_entry_exists, remove_dir_no_symlinks};
 
 use byteorder::{BigEndian, ReadBytesExt};
-use rand::RngCore;
 use rayon::prelude::*;
 
 use std::collections::VecDeque;
@@ -10,19 +10,25 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Distinguishes recoverable share/payload corruption from unrecoverable
-/// destination filesystem errors so multi-share failover only retries when
-/// another share could succeed.
+/// destination filesystem errors or explicit user cancellation so multi-share
+/// failover only retries when another share could succeed.
 #[derive(Debug)]
 pub enum RestoreError {
     PayloadOrArchive(io::Error),
     Destination(io::Error),
+    Cancelled,
 }
 
 impl RestoreError {
     pub fn is_recoverable_with_another_share(&self) -> bool {
         matches!(self, RestoreError::PayloadOrArchive(_))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, RestoreError::Cancelled)
     }
 }
 
@@ -31,6 +37,7 @@ impl fmt::Display for RestoreError {
         match self {
             RestoreError::PayloadOrArchive(err) => write!(f, "{err}"),
             RestoreError::Destination(err) => write!(f, "Destination error: {err}"),
+            RestoreError::Cancelled => write!(f, "Operation cancelled by user"),
         }
     }
 }
@@ -39,6 +46,7 @@ impl std::error::Error for RestoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             RestoreError::PayloadOrArchive(err) | RestoreError::Destination(err) => Some(err),
+            RestoreError::Cancelled => None,
         }
     }
 }
@@ -54,7 +62,11 @@ fn is_destination_io_error(error: &io::Error) -> bool {
     )
 }
 
-struct DecryptReader<R: Read> {
+fn cancelled_io_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+}
+
+struct DecryptReader<'a, R: Read> {
     reader: R,
     cipher: StreamCipher,
     bundle_id: [u8; 16],
@@ -67,15 +79,18 @@ struct DecryptReader<R: Read> {
     buffer_pos: usize,
     final_seen: bool,
     stream_failed: bool,
+    cancelled: bool,
+    cancel: &'a AtomicBool,
 }
 
-impl<R: Read> DecryptReader<R> {
+impl<'a, R: Read> DecryptReader<'a, R> {
     fn new(
         reader: R,
         cipher_suite: CipherSuite,
         master_key: &[u8],
         bundle_id: [u8; 16],
         base_nonce_prefix: [u8; 16],
+        cancel: &'a AtomicBool,
     ) -> io::Result<Self> {
         let cipher = StreamCipher::new(cipher_suite, master_key)?;
 
@@ -92,10 +107,17 @@ impl<R: Read> DecryptReader<R> {
             buffer_pos: 0,
             final_seen: false,
             stream_failed: false,
+            cancelled: false,
+            cancel,
         })
     }
 
     fn read_next_batch(&mut self) -> io::Result<bool> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.cancelled = true;
+            return Err(cancelled_io_error());
+        }
+
         if self.final_seen {
             return Ok(false);
         }
@@ -107,6 +129,11 @@ impl<R: Read> DecryptReader<R> {
         let mut final_tag: Option<Vec<u8>> = None;
 
         while raw_chunks.len() < self.batch_limit {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.cancelled = true;
+                return Err(cancelled_io_error());
+            }
+
             let frame_len = match self.reader.read_u32::<BigEndian>() {
                 Ok(length) => length as usize,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -136,8 +163,6 @@ impl<R: Read> DecryptReader<R> {
                 return Err(error);
             }
 
-            // A frame containing only the authentication tag(s) represents the
-            // dedicated final record. It is not a data chunk.
             if frame_len == tag_overhead {
                 final_tag = Some(ciphertext);
                 break;
@@ -169,10 +194,14 @@ impl<R: Read> DecryptReader<R> {
             let cipher = &self.cipher;
             let bundle_id = &self.bundle_id;
             let base_nonce_prefix = &self.base_nonce_prefix;
+            let cancel = self.cancel;
 
             let decrypted: io::Result<Vec<Vec<u8>>> = raw_chunks
                 .into_par_iter()
                 .map(|(idx, ciphertext)| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancelled_io_error());
+                    }
                     cipher
                         .decrypt_chunk(bundle_id, base_nonce_prefix, idx, &ciphertext)
                         .map_err(|_| {
@@ -191,13 +220,24 @@ impl<R: Read> DecryptReader<R> {
                     }
                 }
                 Err(error) => {
-                    self.stream_failed = true;
+                    if error.kind() == io::ErrorKind::Interrupted
+                        || self.cancel.load(Ordering::Relaxed)
+                    {
+                        self.cancelled = true;
+                    } else {
+                        self.stream_failed = true;
+                    }
                     return Err(error);
                 }
             }
         }
 
         if let Some(final_ciphertext) = final_tag {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.cancelled = true;
+                return Err(cancelled_io_error());
+            }
+
             if let Err(error) = self.cipher.verify_final_record(
                 &self.bundle_id,
                 &self.base_nonce_prefix,
@@ -209,7 +249,6 @@ impl<R: Read> DecryptReader<R> {
                 return Err(error);
             }
 
-            // The final record must be the last item in the share stream.
             let mut trailing = [0u8; 1];
             match self.reader.read(&mut trailing) {
                 Ok(0) => {}
@@ -233,13 +272,18 @@ impl<R: Read> DecryptReader<R> {
     }
 }
 
-impl<R: Read> Read for DecryptReader<R> {
+impl<R: Read> Read for DecryptReader<'_, R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
         }
 
         loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.cancelled = true;
+                return Err(cancelled_io_error());
+            }
+
             if self.buffer_pos < self.buffer.len() {
                 let available = self.buffer.len() - self.buffer_pos;
                 let count = available.min(output.len());
@@ -271,60 +315,21 @@ impl<R: Read> Read for DecryptReader<R> {
     }
 }
 
-fn create_private_staging_dir(output_root: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let mut rng = rand::thread_rng();
-
-    for _ in 0..32 {
-        let mut random_bytes = [0u8; 16];
-        rng.fill_bytes(&mut random_bytes);
-
-        let suffix = random_bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join("");
-
-        let staging_path = output_root.join(format!(".ombracrx-restore-{suffix}.tmp"));
-        let final_path = output_root.join(format!("Ombracrux-Restored-{suffix}"));
-
-        if final_path.exists() {
-            continue;
-        }
-
-        let mut builder = fs::DirBuilder::new();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-
-        match builder.create(&staging_path) {
-            Ok(()) => return Ok((staging_path, final_path)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "Could not create a unique restoration staging directory",
-    ))
-}
-
-/// Restores an archive into a private staging directory and classifies
-/// whether any failure was caused by share/archive corruption or by the
-/// destination filesystem.
-pub fn restore_pipeline_classified<R: Read>(
+/// Restores an archive into a private staging directory with cooperative
+/// cancellation support and classifies failure causes.
+pub fn restore_pipeline_classified_cancellable<R: Read>(
     share_file: R,
     cipher_suite: CipherSuite,
     master_key: &[u8],
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     output_root: &Path,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, RestoreError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RestoreError::Cancelled);
+    }
+
     if !output_root.is_dir() {
         return Err(RestoreError::Destination(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -338,6 +343,7 @@ pub fn restore_pipeline_classified<R: Read>(
         master_key,
         bundle_id,
         base_nonce_prefix,
+        cancel,
     )
     .map_err(RestoreError::PayloadOrArchive)?;
 
@@ -345,17 +351,17 @@ pub fn restore_pipeline_classified<R: Read>(
         create_private_staging_dir(output_root).map_err(RestoreError::Destination)?;
 
     let unpack_result: io::Result<()> = (|| {
-        // The TAR reader may stop after the TAR end markers. The explicit
-        // drain below is therefore required to authenticate the entire
-        // encrypted stream, including its final record.
         {
             let mut archive = tar::Archive::new(&mut decrypt_stream);
             archive.unpack(&staging_path)?;
         }
 
-        // Do not publish the staged files unless every chunk and the
-        // authenticated final record have been read and validated.
         io::copy(&mut decrypt_stream, &mut io::sink())?;
+
+        if cancel.load(Ordering::Relaxed) {
+            decrypt_stream.cancelled = true;
+            return Err(cancelled_io_error());
+        }
 
         if !decrypt_stream.final_seen {
             decrypt_stream.stream_failed = true;
@@ -369,7 +375,10 @@ pub fn restore_pipeline_classified<R: Read>(
     })();
 
     if let Err(error) = unpack_result {
-        let _ = fs::remove_dir_all(&staging_path);
+        let _ = remove_dir_no_symlinks(&staging_path);
+        if decrypt_stream.cancelled || cancel.load(Ordering::Relaxed) {
+            return Err(RestoreError::Cancelled);
+        }
         if decrypt_stream.stream_failed {
             return Err(RestoreError::PayloadOrArchive(error));
         }
@@ -379,10 +388,13 @@ pub fn restore_pipeline_classified<R: Read>(
         return Err(RestoreError::PayloadOrArchive(error));
     }
 
-    // Both paths are inside output_root, so this is a same-filesystem
-    // directory rename. The final path is unique and is checked before use.
-    if final_path.exists() {
-        let _ = fs::remove_dir_all(&staging_path);
+    if cancel.load(Ordering::Relaxed) {
+        let _ = remove_dir_no_symlinks(&staging_path);
+        return Err(RestoreError::Cancelled);
+    }
+
+    if path_entry_exists(&final_path).unwrap_or(true) {
+        let _ = remove_dir_no_symlinks(&staging_path);
 
         return Err(RestoreError::Destination(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -391,17 +403,37 @@ pub fn restore_pipeline_classified<R: Read>(
     }
 
     if let Err(error) = fs::rename(&staging_path, &final_path) {
-        let _ = fs::remove_dir_all(&staging_path);
+        let _ = remove_dir_no_symlinks(&staging_path);
         return Err(RestoreError::Destination(error));
     }
 
     Ok(final_path)
 }
 
+/// Restores an archive into a private staging directory and classifies
+/// whether any failure was caused by share/archive corruption or by the
+/// destination filesystem.
+pub fn restore_pipeline_classified<R: Read>(
+    share_file: R,
+    cipher_suite: CipherSuite,
+    master_key: &[u8],
+    bundle_id: [u8; 16],
+    base_nonce_prefix: [u8; 16],
+    output_root: &Path,
+) -> Result<PathBuf, RestoreError> {
+    let never_cancel = AtomicBool::new(false);
+    restore_pipeline_classified_cancellable(
+        share_file,
+        cipher_suite,
+        master_key,
+        bundle_id,
+        base_nonce_prefix,
+        output_root,
+        &never_cancel,
+    )
+}
+
 /// Restores an archive into a private staging directory.
-///
-/// `output_root` is the existing folder selected by the user. The
-/// fully authenticated result is published as a new child directory.
 pub fn restore_pipeline<R: Read>(
     share_file: R,
     cipher_suite: CipherSuite,

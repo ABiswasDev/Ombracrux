@@ -466,6 +466,16 @@ input[type="number"]:focus {
   line-height: 1.35;
 }
 
+.field-hint code,
+.storage-placeholder code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  color: #cbd5e1;
+  background-color: rgba(30, 41, 59, 0.55);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
 /* Preflight & Storage Verified Banners */
 .storage-banner {
   margin-top: auto;
@@ -719,6 +729,11 @@ input[type="number"]:focus {
   font-weight: 600;
 }
 
+.dock-status.cancelled {
+  color: var(--warning-text);
+  font-weight: 600;
+}
+
 .dock-status.error {
   color: var(--error-text);
   font-weight: 600;
@@ -805,6 +820,12 @@ input[type="number"]:focus {
   gap: 12px;
 }
 
+.dock-active-row {
+  display: grid;
+  grid-template-columns: 3fr 1fr;
+  gap: 12px;
+}
+
 .primary-btn {
   width: 100%;
   background: linear-gradient(180deg, var(--accent) 0%, var(--accent-hover) 100%);
@@ -854,6 +875,31 @@ input[type="number"]:focus {
 
 .secondary-btn:disabled {
   opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cancel-btn {
+  width: 100%;
+  background-color: var(--error-bg);
+  color: var(--error-text);
+  border: 1px solid var(--error-border);
+  border-radius: 8px;
+  padding: 11px 18px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.cancel-btn:hover:not(:disabled) {
+  background-color: rgba(239, 68, 68, 0.24);
+  color: #ffffff;
+}
+
+.cancel-btn:disabled {
+  opacity: 0.55;
   cursor: not-allowed;
 }
 
