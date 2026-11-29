@@ -63,7 +63,78 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Ombracrux ${{ github.ref_name }}'
-          releaseBody: 'Automated release build for Ombracrux. Download the installer for your platform below.'
+          releaseBody: 'Automated release build for Ombracrux desktop installers and standalone CLI binaries.'
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-cli:
+    needs: publish-tauri
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'ubuntu-22.04'
+            target: ''
+            suffix: 'linux-x86_64'
+            binary: 'target/release/ombracrux-cli'
+          - platform: 'windows-latest'
+            target: ''
+            suffix: 'windows-x86_64'
+            binary: 'target/release/ombracrux-cli.exe'
+          - platform: 'macos-latest'
+            target: 'aarch64-apple-darwin'
+            suffix: 'macos-aarch64'
+            binary: 'target/aarch64-apple-darwin/release/ombracrux-cli'
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Build release CLI binary
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release -p ombracrux-cli --target ${{ matrix.target }}
+          else
+            cargo build --release -p ombracrux-cli
+          fi
+        shell: bash
+
+      - name: Package and upload Unix CLI archive
+        if: matrix.platform != 'windows-latest'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          ARCHIVE="ombracrux-cli-${{ github.ref_name }}-${{ matrix.suffix }}.tar.gz"
+          tar -czf "$ARCHIVE" -C "$(dirname "${{ matrix.binary }}")" "$(basename "${{ matrix.binary }}")"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+          gh release upload "${{ github.ref_name }}" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+
+      - name: Package and upload Windows CLI archive
+        if: matrix.platform == 'windows-latest'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $archive = "ombracrux-cli-${{ github.ref_name }}-${{ matrix.suffix }}.zip"
+          Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -FilePath "$archive.sha256" -Encoding ascii
+          gh release upload "${{ github.ref_name }}" "$archive" "$archive.sha256" --clobber

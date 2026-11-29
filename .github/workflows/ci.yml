@@ -57,7 +57,7 @@ jobs:
       - name: Run automated test suite
         run: cargo test --workspace
 
-  windows-core-test:
+  windows-core-and-cli-test:
     runs-on: windows-latest
 
     steps:
@@ -72,5 +72,5 @@ jobs:
         with:
           workspaces: '. -> target'
 
-      - name: Run core tests on Windows
-        run: cargo test -p ombracrux-core
+      - name: Run core and CLI tests on Windows
+        run: cargo test -p ombracrux-core -p ombracrux-cli

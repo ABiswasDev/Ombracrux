@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ombracrux-core",
+    "apps/cli",
     "src-tauri",
 ]
 resolver = "2"
