@@ -1,0 +1,254 @@
+# Ombracrux CLI Quickstart Guide (`v0.3.0`)
+
+`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, `v5` binary wire format, filesystem guards, and Workspace Hygiene logic as the Ombracrux desktop application.
+
+Shares created with `ombracrux-cli` are 100% binary-compatible with the Ombracrux Desktop GUI, and vice versa.
+
+---
+
+## 1. Operational Facts & Boundaries (Read Before Use)
+
+Before putting Ombracrux into production or cold-storage workflows, understand how the engine actually works:
+
+* **Passwordless Threshold Security ($T$-of-$N$):** Ombracrux does not use passwords or passphrases. It generates a fresh CSPRNG master key per vault (`256-bit` or `512-bit`), splits the key across $N$ shares using Shamir's Secret Sharing over $\text{GF}(2^8)$, and destroys the master key in memory upon completion.
+  * Anyone who obtains **$T$ or more shares** from the same bundle can reconstruct the key and decrypt the vault.
+  * Losing more than **$N - T$ shares** makes the vault **mathematically and permanently unrecoverable**.
+* **Full Payload Replication ($N \times$ Storage):** Each `.ombracrx` share contains its own authenticated header, its unique Shamir key fragment, and a complete AEAD-encrypted copy of the archive payload. Creating $N$ shares requires roughly **$N \times \text{source folder size}$** of free disk space in the output directory. This design enables **automatic payload failover** during restoration if one or more share files suffer bit rot or media corruption.
+* **No Compression:** Source directories are streamed as uncompressed TAR archives directly in bounded RAM (no plaintext `.tar` file is ever written to disk). Expect encrypted share sizes to be slightly larger than the raw folder size due to TAR headers and per-chunk AEAD framing.
+* **Strict Symlink & Special File Rejection:** Source directories cannot contain symbolic links, Windows NTFS junctions/reparse points, FIFOs, sockets, or device files. Source entries are verified against concurrent replacement (TOCTOU checks) while archiving.
+* **No Overwriting:** `split` and `manifest` refuse to overwrite any existing `.ombracrx`, `.manifest.json`, or `.recovery-card.html` files. `restore` always unpacks into a brand-new `Ombracrux-Restored-<32-hex>` folder inside `--output`.
+* **Wire Format `v5` Only:** `v0.3.0` reads and writes `OMBRACRX` wire format `v5`. Legacy `v4` shares are explicitly rejected.
+* **Host Trust Boundary:** Ombracrux protects archives at rest across separated storage locations. It does **not** protect against malware or root-level adversaries on the host machine running `split` or `restore`, OS swap/hibernation paging, or physical flash/SSD wear-leveling retaining unlinked temporary blocks.
+
+---
+
+## 2. Installation & Verification
+
+### Option A: Prebuilt Release Binary
+Download the archive matching your platform from the GitHub Releases page along with its `.sha256` checksum file:
+
+```bash
+# Linux (x86_64)
+sha256sum -c ombracrux-cli-v0.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf ombracrux-cli-v0.3.0-linux-x86_64.tar.gz
+chmod +x ombracrux-cli
+./ombracrux-cli --version
+```
+
+```bash
+# macOS (Apple Silicon)
+shasum -a 256 -c ombracrux-cli-v0.3.0-macos-aarch64.tar.gz.sha256
+tar -xzf ombracrux-cli-v0.3.0-macos-aarch64.tar.gz
+chmod +x ombracrux-cli
+./ombracrux-cli --version
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\ombracrux-cli-v0.3.0-windows-x86_64.zip -Algorithm SHA256
+# Compare output against ombracrux-cli-v0.3.0-windows-x86_64.zip.sha256
+Expand-Archive .\ombracrux-cli-v0.3.0-windows-x86_64.zip -DestinationPath .\ombracrux-cli
+.\ombracrux-cli\ombracrux-cli.exe --version
+```
+
+### Option B: Build from Source (Rust Workspace)
+
+```bash
+git clone https://github.com/ABiswasDev/Ombracrux.git
+cd Ombracrux
+cargo build --release -p ombracrux-cli
+./target/release/ombracrux-cli --help
+```
+
+---
+
+## 3. Cipher Suites (`v5` Wire Format)
+
+All cipher suites stream 1 MiB (`1,048,576` B) chunks across CPU cores in parallel batches, authenticate headers via 32-byte HMAC-SHA256, bind 41-byte per-chunk AAD, and terminate with an authenticated EOF record.
+
+| CLI Flag (`-c` / `--cipher`) | Full Wire Code | Master Key | Header Size | Per-Chunk Overhead | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `xchacha20` *(Default)* | `xchacha20-poly1305` | 256-bit | 113 B | 20 B | Constant-time software AEAD with 192-bit extended nonce. Fast on all CPUs including hardware without AES-NI. |
+| `aes256gcmsiv` | `aes-256-gcm-siv` | 256-bit | 113 B | 20 B | RFC 8452 AES-256-GCM-SIV providing nonce-misuse resistance and hardware AES acceleration where available. |
+| `cascaded` | `cascaded-xchacha20-aes256-gcm-siv` | 512-bit | 145 B | 36 B | Independent 256-bit keys for inner `AES-256-GCM-SIV` wrapped inside outer `XChaCha20-Poly1305`. Highest cryptographic margin; ~2x CPU cost. |
+
+---
+
+## 4. Command Reference & Examples
+
+### 4.1 `split` — Encrypt & Split a Directory into Threshold Shares
+
+```bash
+ombracrux-cli split \
+  --input /path/to/source_folder \
+  --output /path/to/share_output \
+  --name ColdVault_2026 \
+  --threshold 3 \
+  --shares 5 \
+  --cipher cascaded \
+  --manifest
+```
+
+**Options:**
+* `-i, --input <DIR>`: Existing source directory (cannot be a symlink or contain symlinks).
+* `-o, --output <DIR>`: Existing destination directory **outside** the source directory tree.
+* `-n, --name <NAME>`: Filename prefix (default: `Ombracrux_Vault`). Allowed characters: ASCII letters, digits, `_`, `-`.
+* `-t, --threshold <T>`: Minimum shares needed to recover ($1 \le T \le N$). Avoid $T=1$ unless you want pure redundancy with zero threshold confidentiality.
+* `-s, --shares <N>`: Total shares to generate ($2 \le N \le 255$).
+* `-c, --cipher <SUITE>`: `xchacha20` (default), `aes256gcmsiv`, or `cascaded`.
+* `--manifest`: Also writes `<name>.manifest.json` (SHA-256 checksums, bundle metadata, zero source paths) and `<name>.recovery-card.html` (offline printable recovery guide).
+
+**Output Artifacts:**
+* `<name>.part1.ombracrx` through `<name>.partN.ombracrx`
+* *(with `--manifest`)* `<name>.manifest.json` and `<name>.recovery-card.html`
+
+**Atomicity & Cancellation:**
+Shares are written to hidden `.ombracrux-*.partial` temporary files, flushed and `fsync`'d to disk, and published atomically via noclobber rename only after the entire archive succeeds. Pressing `Ctrl+C` triggers cooperative cancellation, deletes all `.partial` files, rolls back any partial state, and exits with code `130`.
+
+---
+
+### 4.2 `inspect` — Check Share Headers & Bundle Compatibility
+
+Reads only the fixed-size binary headers (instant, even on multi-gigabyte shares) to verify that all selected files belong to the same bundle, share the same cipher suite, have no duplicate share indices, and meet threshold $T$.
+
+```bash
+# Human-readable inspection
+ombracrux-cli inspect /mnt/usb1/ColdVault_2026.part1.ombracrx \
+                      /mnt/usb2/ColdVault_2026.part3.ombracrx \
+                      /mnt/usb3/ColdVault_2026.part5.ombracrx
+
+# Machine-readable JSON output for scripts/automation
+ombracrux-cli inspect --json /path/to/shares/*.ombracrx
+```
+
+*Note:* `inspect` parses header structure and checks bundle consistency without reconstructing the master key. To cryptographically authenticate headers and every encrypted payload byte, run `verify`.
+
+---
+
+### 4.3 `verify` — In-Memory Dry-Run Cryptographic Audit (Zero Disk Writes)
+
+Reconstructs the master key in memory, verifies every share's HMAC-SHA256 header tag, decrypts **every provided share's full payload stream in RAM**, validates TAR headers/paths (rejecting path traversal or symlink entries), and verifies the authenticated EOF record—without writing a single byte of plaintext to disk.
+
+```bash
+ombracrux-cli verify \
+  /mnt/usb1/ColdVault_2026.part1.ombracrx \
+  /mnt/usb2/ColdVault_2026.part3.ombracrx \
+  /mnt/usb3/ColdVault_2026.part5.ombracrx
+```
+
+* Requires at least $T$ valid shares from the same bundle.
+* Pass all $N$ shares if you want to audit every copy before distributing them to cold storage.
+* Exits with code `0` only if **every** passed share is 100% cryptographically intact.
+
+---
+
+### 4.4 `restore` — Reconstruct & Unpack with Automatic Failover
+
+Reconstructs the master key from the provided shares, authenticates all headers, decrypts and unpacks the archive into a private hidden staging directory (`.ombracrx-restore-<32-hex>.tmp`, `0o700` on Unix), validates the final authenticated EOF tag, and atomically renames the staging folder to `Ombracrux-Restored-<32-hex>`.
+
+```bash
+ombracrux-cli restore \
+  --output /path/to/recovery_root \
+  /mnt/usb1/ColdVault_2026.part1.ombracrx \
+  /mnt/usb2/ColdVault_2026.part3.ombracrx \
+  /mnt/usb3/ColdVault_2026.part5.ombracrx
+```
+
+**Automatic Payload Failover Behavior:**
+* If Share #1's header is valid (contributing to key reconstruction) but its encrypted payload is damaged or truncated, `ombracrux-cli` deletes the partial `.tmp` staging directory and automatically retries unpacking from Share #2 (and so on across all provided shares).
+* If restoration fails due to a **destination error** (permission denied, disk full, read-only filesystem) or `Ctrl+C` cancellation, `ombracrux-cli` removes the staging directory and aborts immediately without pointless retries.
+
+---
+
+### 4.5 `manifest` — Generate Recovery Manifest & Printable Card Later
+
+If you ran `split` without `--manifest`, you can generate the SHA-256 manifest and printable HTML recovery card afterward from the completed shares:
+
+```bash
+ombracrux-cli manifest \
+  --output /path/to/recovery_docs \
+  --name ColdVault_2026 \
+  /path/to/shares/ColdVault_2026.part*.ombracrx
+```
+
+---
+
+### 4.6 `clean` — Workspace Hygiene for Crash Artifacts
+
+If a system loses power or is forcefully terminated (`SIGKILL`) mid-operation, hidden temporary files (`.ombracrux-*.partial` or `.ombracrx-restore-*.tmp`) may remain on disk. `clean` scans and removes **only** those exact Ombracrux temporary patterns while skipping symlinks and never touching completed `.ombracrx` shares, manifests, or user files.
+
+```bash
+# Preview orphaned artifacts without deleting anything
+ombracrux-cli clean --dir /path/to/output_or_usb --dry-run
+
+# Remove orphaned temporary artifacts
+ombracrux-cli clean --dir /path/to/output_or_usb
+```
+
+*Honest limitation:* `clean` performs standard OS unlinking (`remove_file` / `remove_dir`). On SSDs, NVMe drives, USB flash sticks, and copy-on-write filesystems, OS deletion does not guarantee physical flash block erasure.
+
+---
+
+## 5. Exit Codes
+
+| Exit Code | Meaning |
+| :---: | :--- |
+| `0` | Operation completed successfully and passed all cryptographic checks. |
+| `1` | Validation, I/O, threshold, header authentication, or payload integrity failure. |
+| `130` | Operation cancelled via `Ctrl+C` (`SIGINT`). Temporary `.partial` / `.tmp` artifacts were cleaned up. |
+
+---
+
+## 6. Standard Operating Procedures (SOP)
+
+### SOP A: Cold-Storage Vault Creation & Distribution
+1. **Stage on trusted local storage first:** Split your source directory onto a fast local drive rather than directly onto a slow USB stick when creating many shares (avoids prolonged `fsync` stalls and simplifies verification).
+2. **Choose threshold parameters deliberately:**
+   * Personal high-reliability backup: **2-of-3** (tolerates 1 lost/corrupted drive; any 2 recover).
+   * Multi-location / estate cold storage: **3-of-5** (tolerates 2 lost/corrupted drives; no single site or thief with 2 drives can decrypt).
+3. **Create shares with manifest enabled:**
+   ```bash
+   ombracrux-cli split -i ./sensitive_docs -o ./staging_out -n Estate2026 -t 3 -s 5 -c cascaded --manifest
+   ```
+4. **Run an immediate dry-run audit across ALL $N$ shares before moving them:**
+   ```bash
+   ombracrux-cli verify ./staging_out/Estate2026.part*.ombracrx
+   ```
+5. **Copy each share to its own physically separated medium** (different USB drives, optical discs, or geographically separated hosts). Verify the SHA-256 hash of each copied share on the target media against `Estate2026.manifest.json`:
+   ```bash
+   sha256sum /mnt/usb1/Estate2026.part1.ombracrx
+   ```
+6. **Print `Estate2026.recovery-card.html`** offline and record the physical storage locations of each numbered share.
+7. **Clean up staging copies** once all target drives are checksum-verified and safely ejected (`sync` / Safe Eject).
+
+### SOP B: Periodic Bit-Rot Audit (Recommended Every 6–12 Months)
+1. Gather at least $T$ shares (or all available shares).
+2. Run `ombracrux-cli verify <share_1> <share_2> ...` — this authenticates every byte in RAM with zero plaintext written to disk.
+3. If a single share fails verification while at least $T$ intact shares remain, restore the vault on an offline machine and generate a fresh set of shares (rotating the master key and bundle ID) onto healthy media.
+
+### SOP C: Bit-for-Bit Post-Restore Verification (Optional Drill)
+When testing your backup workflow before trusting it with critical data:
+```bash
+ombracrux-cli restore -o ./restore_test ./staging_out/Estate2026.part1.ombracrx \
+                                        ./staging_out/Estate2026.part3.ombracrx \
+                                        ./staging_out/Estate2026.part5.ombracrx
+diff -rq ./sensitive_docs ./restore_test/Ombracrux-Restored-*
+```
+Empty output from `diff -rq` confirms 100% bit-for-bit identical recovery.
+
+---
+
+## 7. Best Practices & Troubleshooting
+
+* **Never store $T$ or more shares in the same physical location or cloud account.** Threshold security collapses if an adversary or fire can reach $T$ shares at once.
+* **Keep extra shares available during recovery.** If your threshold is 3-of-5 and you have 4 shares on hand, pass all 4 to `restore` so automatic failover has a spare intact payload if one drive has bad sectors.
+* **Use `v5` cipher choice intentionally:** Use `xchacha20` for general speed and portability, `aes256gcmsiv` for RFC 8452 nonce-misuse resistance, and `cascaded` when you want 512-bit defense-in-depth across two unrelated cipher families.
+
+| Common Error | Cause | Resolution |
+| :--- | :--- | :--- |
+| `Symlinks are not currently supported in source directories` | Source tree contains a symlink or Windows NTFS junction. | Remove or replace the symlink with a regular file/directory before splitting. |
+| `Unsafe output location: choose a directory outside the source directory tree` | `--output` is equal to or inside `--input`. | Point `--output` to a sibling or separate directory. |
+| `Output already exists. Nothing was overwritten` | Target `.ombracrx` or manifest file already exists. | Choose a new `--name` or an empty `--output` directory. |
+| `Insufficient disk space on destination drive` | Destination has less free space than $N \times \text{estimated share size}$. | Free up space, reduce `--shares`, or write to a larger drive. |
+| `Share mismatch: selected files do not belong to the same bundle` | Mixed shares from two different split runs. | Run `ombracrux-cli inspect` on individual files and match by `Bundle ID`. |
+| `Unsupported share format version` | Attempting to open a pre-`v5` legacy share. | Use the matching legacy version to restore, then re-split with `v0.3.0`. |
