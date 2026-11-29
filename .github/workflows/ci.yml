@@ -1,20 +1,44 @@
-name: CI
+name: Ombracrux Security & CI Suite
 
 on:
   push:
-    branches: [main]
+    branches: [ "main" ]
   pull_request:
-    branches: [main]
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  check-and-test:
-    runs-on: ubuntu-22.04
+  rust-security-suite:
+    name: Workspace Security & Interop Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install Linux system dependencies
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install Frontend Dependencies & Build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Tauri v2 Linux Dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -23,54 +47,26 @@ jobs:
             librsvg2-dev \
             patchelf
 
-      - name: Setup Node.js 24 LTS
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Setup Rust stable toolchain
+      - name: Setup Rust Stable Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
 
-      - name: Check Rust formatting
+      - name: Check Rust Formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
-      - name: Lint workspace with Clippy
+      - name: Lint Workspace with Clippy
+        if: runner.os == 'Linux'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Compile workspace
+      - name: Verify Workspace Compilation & Warnings
         run: cargo check --workspace --all-targets
 
-      - name: Run automated test suite
-        run: cargo test --workspace
-
-  windows-core-and-cli-test:
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: '. -> target'
-
-      - name: Run core and CLI tests on Windows
-        run: cargo test -p ombracrux-core -p ombracrux-cli
+      - name: Run Core, Desktop & CLI Interop Suite
+        run: cargo test --workspace -- --nocapture

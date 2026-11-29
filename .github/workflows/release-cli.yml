@@ -1,0 +1,150 @@
+name: 'Publish CLI Releases'
+
+on:
+  push:
+    tags:
+      - 'cli-v*'
+  workflow_dispatch:
+
+jobs:
+  create-cli-release:
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.create_release.outputs.release_id }}
+      is_prerelease: ${{ steps.release_gate.outputs.is_prerelease }}
+    steps:
+      - name: Validate Tag & Determine CLI Release Mode
+        id: release_gate
+        shell: bash
+        run: |
+          if [[ ! "${{ github.ref }}" =~ ^refs/tags/cli-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: CLI release workflow must run on a valid cli-vX.Y.Z tag (got '${{ github.ref }}')."
+            exit 1
+          fi
+
+          if [[ "${{ github.ref }}" =~ ^refs/tags/cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "CLI Release Mode: STABLE RELEASE (${{ github.ref_name }})"
+          else
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "CLI Release Mode: PRE-RELEASE (${{ github.ref_name }})"
+          fi
+
+      - name: Create Single Draft CLI Release
+        id: create_release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CLEAN_VERSION="${GITHUB_REF_NAME#cli-}"
+          RELEASE_ID=$(gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/releases" \
+            -f tag_name="${{ github.ref_name }}" \
+            -f name="Ombracrux CLI ${CLEAN_VERSION}" \
+            -f body="Automated cross-platform CLI release binaries (Linux x86_64, Windows x86_64, macOS arm64 & x86_64) with SHA-256 checksums." \
+            -F draft=true \
+            -F prerelease=${{ steps.release_gate.outputs.is_prerelease }} \
+            --jq '.id')
+          echo "Created Draft CLI Release ID: ${RELEASE_ID}"
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+  build-and-attach-cli:
+    needs: create-cli-release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact_suffix: linux-x86_64
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_suffix: windows-x86_64
+            ext: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_suffix: macos-aarch64
+            ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_suffix: macos-x86_64
+            ext: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Build CLI Binary (${{ matrix.target }})
+        run: cargo build --release --locked -p ombracrux-cli --target ${{ matrix.target }}
+
+      - name: Package & Hash Archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_PATH="target/${{ matrix.target }}/release/ombracrux-cli"
+          test -x "${BIN_PATH}"
+          mkdir -p dist
+          ARCHIVE="ombracrux-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.tar.gz"
+          cp "${BIN_PATH}" dist/ombracrux-cli
+          cp docs/QUICKSTART_CLI.md dist/QUICKSTART_CLI.md
+          cp README.md dist/README.md
+          cp LICENSE dist/LICENSE
+          tar -czf "${ARCHIVE}" -C dist ombracrux-cli QUICKSTART_CLI.md README.md LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi
+          test -s "${ARCHIVE}"
+          test -s "${ARCHIVE}.sha256"
+
+      - name: Package & Hash Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $binPath = "target/${{ matrix.target }}/release/ombracrux-cli.exe"
+          if (-not (Test-Path $binPath)) {
+            Write-Error "Compiled CLI binary not found at $binPath"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "ombracrux-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.zip"
+          Copy-Item $binPath -Destination "dist/ombracrux-cli.exe"
+          Copy-Item "docs/QUICKSTART_CLI.md" -Destination "dist/QUICKSTART_CLI.md"
+          Copy-Item "README.md" -Destination "dist/README.md"
+          Copy-Item "LICENSE" -Destination "dist/LICENSE"
+          Compress-Archive -Path dist/* -DestinationPath $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii -FilePath "$archive.sha256"
+          if (-not (Test-Path $archive) -or -not (Test-Path "$archive.sha256")) {
+            Write-Error "Failed to generate release archive or SHA-256 checksum."
+            exit 1
+          }
+
+      - name: Attach Archive & Checksum to Draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          ARCHIVE="ombracrux-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.${{ matrix.ext }}"
+          gh release upload "${{ github.ref_name }}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber

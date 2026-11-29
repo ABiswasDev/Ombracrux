@@ -1,6 +1,6 @@
 {
   "productName": "Ombracrux",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "identifier": "com.ombraveil.ombracrux",
   "build": {
     "beforeDevCommand": "npm run dev",
