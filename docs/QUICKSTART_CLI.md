@@ -1,6 +1,6 @@
-# Ombracrux CLI Quickstart Guide (`v0.3.0`)
+# Ombracrux CLI Quickstart Guide (`v0.4.1-beta`)
 
-`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, `v5` binary wire format, filesystem guards, and Workspace Hygiene logic as the Ombracrux desktop application.
+`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, `v5` binary wire format, unified TAR policy, filesystem guards, durability syncing, and cross-process Workspace Hygiene logic as the Ombracrux desktop application.
 
 Shares created with `ombracrux-cli` are 100% binary-compatible with the Ombracrux Desktop GUI, and vice versa.
 
@@ -8,16 +8,16 @@ Shares created with `ombracrux-cli` are 100% binary-compatible with the Ombracru
 
 ## 1. Operational Facts & Boundaries (Read Before Use)
 
-Before putting Ombracrux into production or cold-storage workflows, understand how the engine actually works:
+Before putting Ombracrux into cold-storage workflows, understand how the engine actually works:
 
-* **Passwordless Threshold Security ($T$-of-$N$):** Ombracrux does not use passwords or passphrases. It generates a fresh CSPRNG master key per vault (`256-bit` or `512-bit`), splits the key across $N$ shares using Shamir's Secret Sharing over $\text{GF}(2^8)$, and destroys the master key in memory upon completion.
+* **Passwordless Threshold Security ($T$-of-$N$):** Ombracrux does not use passwords or passphrases. It generates a fresh CSPRNG master key per vault (`256-bit` or `512-bit`), splits the key across $N$ shares using Shamir's Secret Sharing over $\text{GF}(2^8)$ (`blahaj` with zeroization), and clears the master key in memory upon completion.
   * Anyone who obtains **$T$ or more shares** from the same bundle can reconstruct the key and decrypt the vault.
   * Losing more than **$N - T$ shares** makes the vault **mathematically and permanently unrecoverable**.
 * **Full Payload Replication ($N \times$ Storage):** Each `.ombracrx` share contains its own authenticated header, its unique Shamir key fragment, and a complete AEAD-encrypted copy of the archive payload. Creating $N$ shares requires roughly **$N \times \text{source folder size}$** of free disk space in the output directory. This design enables **automatic payload failover** during restoration if one or more share files suffer bit rot or media corruption.
-* **No Compression:** Source directories are streamed as uncompressed TAR archives directly in bounded RAM (no plaintext `.tar` file is ever written to disk). Expect encrypted share sizes to be slightly larger than the raw folder size due to TAR headers and per-chunk AEAD framing.
-* **Strict Symlink & Special File Rejection:** Source directories cannot contain symbolic links, Windows NTFS junctions/reparse points, FIFOs, sockets, or device files. Source entries are verified against concurrent replacement (TOCTOU checks) while archiving.
+* **No Compression & Streaming Memory Behavior:** Source directories are streamed as uncompressed TAR archives directly through a bounded in-memory channel with zeroized plaintext buffers (no plaintext `.tar` file is ever written to disk). Expect encrypted share sizes to be slightly larger than the raw folder size due to TAR headers and per-chunk AEAD framing. *(Payload buffers and durability sync batches are bounded, while TAR path-validation bookkeeping scales with the number of archived files and folders.)*
+* **Strict Symlink, Special File & Mutation Checks:** Source directories cannot contain symbolic links, Windows NTFS junctions/reparse points, FIFOs, sockets, or device files. Source files are verified on open (TOCTOU checks) and checked before and after reading to catch mid-read truncation, extension, modification, or atomic replacement. Close programs writing to the source folder before splitting.
 * **No Overwriting:** `split` and `manifest` refuse to overwrite any existing `.ombracrx`, `.manifest.json`, or `.recovery-card.html` files. `restore` always unpacks into a brand-new `Ombracrux-Restored-<32-hex>` folder inside `--output`.
-* **Wire Format `v5` Only:** `v0.3.0` reads and writes `OMBRACRX` wire format `v5`. Legacy `v4` shares are explicitly rejected.
+* **Wire Format `v5` Only:** `v0.4.1-beta` reads and writes `OMBRACRX` wire format `v5`. Legacy `v4` shares are explicitly rejected.
 * **Host Trust Boundary:** Ombracrux protects archives at rest across separated storage locations. It does **not** protect against malware or root-level adversaries on the host machine running `split` or `restore`, OS swap/hibernation paging, or physical flash/SSD wear-leveling retaining unlinked temporary blocks.
 
 ---
@@ -25,29 +25,32 @@ Before putting Ombracrux into production or cold-storage workflows, understand h
 ## 2. Installation & Verification
 
 ### Option A: Prebuilt Release Binary
-Download the archive matching your platform from the GitHub Releases page along with its `.sha256` checksum file:
+Download the archive matching your platform from the GitHub Releases page (`cli-v0.4.1-beta`) along with its `.sha256` checksum file:
 
 ```bash
 # Linux (x86_64)
-sha256sum -c ombracrux-cli-v0.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf ombracrux-cli-v0.3.0-linux-x86_64.tar.gz
+sha256sum -c ombracrux-cli-v0.4.1-beta-linux-x86_64.tar.gz.sha256
+gh attestation verify ombracrux-cli-v0.4.1-beta-linux-x86_64.tar.gz --repo ABiswasDev/Ombracrux
+tar -xzf ombracrux-cli-v0.4.1-beta-linux-x86_64.tar.gz
 chmod +x ombracrux-cli
 ./ombracrux-cli --version
 ```
 
 ```bash
 # macOS (Apple Silicon)
-shasum -a 256 -c ombracrux-cli-v0.3.0-macos-aarch64.tar.gz.sha256
-tar -xzf ombracrux-cli-v0.3.0-macos-aarch64.tar.gz
+shasum -a 256 -c ombracrux-cli-v0.4.1-beta-macos-aarch64.tar.gz.sha256
+gh attestation verify ombracrux-cli-v0.4.1-beta-macos-aarch64.tar.gz --repo ABiswasDev/Ombracrux
+tar -xzf ombracrux-cli-v0.4.1-beta-macos-aarch64.tar.gz
 chmod +x ombracrux-cli
 ./ombracrux-cli --version
 ```
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\ombracrux-cli-v0.3.0-windows-x86_64.zip -Algorithm SHA256
-# Compare output against ombracrux-cli-v0.3.0-windows-x86_64.zip.sha256
-Expand-Archive .\ombracrux-cli-v0.3.0-windows-x86_64.zip -DestinationPath .\ombracrux-cli
+Get-FileHash .\ombracrux-cli-v0.4.1-beta-windows-x86_64.zip -Algorithm SHA256
+# Compare output against ombracrux-cli-v0.4.1-beta-windows-x86_64.zip.sha256
+gh attestation verify .\ombracrux-cli-v0.4.1-beta-windows-x86_64.zip --repo ABiswasDev/Ombracrux
+Expand-Archive .\ombracrux-cli-v0.4.1-beta-windows-x86_64.zip -DestinationPath .\ombracrux-cli
 .\ombracrux-cli\ombracrux-cli.exe --version
 ```
 
@@ -76,7 +79,7 @@ All cipher suites stream 1 MiB (`1,048,576` B) chunks across CPU cores in parall
 
 ## 4. Command Reference & Examples
 
-### 4.1 `split` — Encrypt & Split a Directory into Threshold Shares
+### 4.1 `split` - Encrypt & Split a Directory into Threshold Shares
 
 ```bash
 ombracrux-cli split \
@@ -102,12 +105,12 @@ ombracrux-cli split \
 * `<name>.part1.ombracrx` through `<name>.partN.ombracrx`
 * *(with `--manifest`)* `<name>.manifest.json` and `<name>.recovery-card.html`
 
-**Atomicity & Cancellation:**
-Shares are written to hidden `.ombracrux-*.partial` temporary files, flushed and `fsync`'d to disk, and published atomically via noclobber rename only after the entire archive succeeds. Pressing `Ctrl+C` triggers cooperative cancellation, deletes all `.partial` files, rolls back any partial state, and exits with code `130`.
+**Durability, Locking & Cancellation:**
+`split` holds a shared directory lock (`.ombracrux.lock`) on `--output` for the entire operation so concurrent `clean` runs cannot disturb active temporary files. Shares are written to hidden `.ombracrux-*.partial` files, flushed and `sync_all()`'d to disk, published atomically via `persist_noclobber`, and followed by parent directory metadata syncing on Unix. If post-publish directory sync fails, `ombracrux-cli` keeps the published shares and prints a warning to `stderr`. Pressing `Ctrl+C` triggers cooperative cancellation, deletes all `.partial` files, rolls back any uncommitted state, and exits with code `130`.
 
 ---
 
-### 4.2 `inspect` — Check Share Headers & Bundle Compatibility
+### 4.2 `inspect` - Check Share Headers & Bundle Compatibility
 
 Reads only the fixed-size binary headers (instant, even on multi-gigabyte shares) to verify that all selected files belong to the same bundle, share the same cipher suite, have no duplicate share indices, and meet threshold $T$.
 
@@ -125,9 +128,9 @@ ombracrux-cli inspect --json /path/to/shares/*.ombracrx
 
 ---
 
-### 4.3 `verify` — In-Memory Dry-Run Cryptographic Audit (Zero Disk Writes)
+### 4.3 `verify` - In-Memory Dry-Run Cryptographic Audit (Zero Disk Writes)
 
-Reconstructs the master key in memory, verifies every share's HMAC-SHA256 header tag, decrypts **every provided share's full payload stream in RAM**, validates TAR headers/paths (rejecting path traversal or symlink entries), and verifies the authenticated EOF record—without writing a single byte of plaintext to disk.
+Reconstructs the master key in memory, verifies every share's HMAC-SHA256 header tag, decrypts **every provided share's full payload stream in RAM**, enforces the shared `TarPolicyValidator` (rejecting path traversal, duplicate normalized paths, symlinks, or special TAR entries), and verifies the authenticated EOF record without writing a single byte of plaintext to disk.
 
 ```bash
 ombracrux-cli verify \
@@ -142,9 +145,9 @@ ombracrux-cli verify \
 
 ---
 
-### 4.4 `restore` — Reconstruct & Unpack with Automatic Failover
+### 4.4 `restore` - Reconstruct & Unpack with Durable Staging & Automatic Failover
 
-Reconstructs the master key from the provided shares, authenticates all headers, decrypts and unpacks the archive into a private hidden staging directory (`.ombracrx-restore-<32-hex>.tmp`, `0o700` on Unix), validates the final authenticated EOF tag, and atomically renames the staging folder to `Ombracrux-Restored-<32-hex>`.
+Reconstructs the master key from the provided shares, authenticates all headers, acquires a shared directory coordination lock on `--output`, decrypts and unpacks the archive into a private hidden staging directory (`.ombracrx-restore-<32-hex>.tmp`, `0o700` on Unix) under the unified TAR policy, validates the final authenticated EOF tag, syncs restored files (in parallel batches of 256) and staged directories bottom-up to disk, atomically renames the staging folder to `Ombracrux-Restored-<32-hex>`, and flushes parent directory metadata on Unix.
 
 ```bash
 ombracrux-cli restore \
@@ -154,15 +157,16 @@ ombracrux-cli restore \
   /mnt/usb3/ColdVault_2026.part5.ombracrx
 ```
 
-**Automatic Payload Failover Behavior:**
+**Automatic Payload Failover & Durability Behavior:**
 * If Share #1's header is valid (contributing to key reconstruction) but its encrypted payload is damaged or truncated, `ombracrux-cli` deletes the partial `.tmp` staging directory and automatically retries unpacking from Share #2 (and so on across all provided shares).
 * If restoration fails due to a **destination error** (permission denied, disk full, read-only filesystem) or `Ctrl+C` cancellation, `ombracrux-cli` removes the staging directory and aborts immediately without pointless retries.
+* If publication succeeds but final parent-directory durability sync fails, `ombracrux-cli` prints the restored folder path and emits a durability warning on `stderr` rather than reporting a failed recovery.
 
 ---
 
-### 4.5 `manifest` — Generate Recovery Manifest & Printable Card Later
+### 4.5 `manifest` - Generate Recovery Manifest & Printable Card Later
 
-If you ran `split` without `--manifest`, you can generate the SHA-256 manifest and printable HTML recovery card afterward from the completed shares:
+If you ran `split` without `--manifest`, you can generate the SHA-256 manifest and printable HTML recovery card afterward from the completed shares. `manifest` acquires a shared directory Hygiene lock on `--output`, writes to synced `.ombracrux-meta-*.partial` staging files, publishes without overwriting existing files, and syncs parent directory metadata.
 
 ```bash
 ombracrux-cli manifest \
@@ -173,9 +177,9 @@ ombracrux-cli manifest \
 
 ---
 
-### 4.6 `clean` — Workspace Hygiene for Crash Artifacts
+### 4.6 `clean` - Cross-Process Workspace Hygiene for Crash Artifacts
 
-If a system loses power or is forcefully terminated (`SIGKILL`) mid-operation, hidden temporary files (`.ombracrux-*.partial` or `.ombracrx-restore-*.tmp`) may remain on disk. `clean` scans and removes **only** those exact Ombracrux temporary patterns while skipping symlinks and never touching completed `.ombracrx` shares, manifests, or user files.
+If a system loses power or is forcefully terminated (`SIGKILL`) mid-operation, hidden temporary files (`.ombracrux-*.partial` or `.ombracrx-restore-*.tmp`) may remain on disk. `clean` acquires a non-blocking exclusive lock on `.ombracrux.lock`, skips the directory if any GUI or CLI Ombracrux operation is actively running there, and otherwise removes **only** those exact Ombracrux temporary patterns while skipping symlinks and never touching completed `.ombracrx` shares, manifests, or user files.
 
 ```bash
 # Preview orphaned artifacts without deleting anything
@@ -221,9 +225,9 @@ ombracrux-cli clean --dir /path/to/output_or_usb
 6. **Print `Estate2026.recovery-card.html`** offline and record the physical storage locations of each numbered share.
 7. **Clean up staging copies** once all target drives are checksum-verified and safely ejected (`sync` / Safe Eject).
 
-### SOP B: Periodic Bit-Rot Audit (Recommended Every 6–12 Months)
+### SOP B: Periodic Bit-Rot Audit (Recommended Every 6 to 12 Months)
 1. Gather at least $T$ shares (or all available shares).
-2. Run `ombracrux-cli verify <share_1> <share_2> ...` — this authenticates every byte in RAM with zero plaintext written to disk.
+2. Run `ombracrux-cli verify <share_1> <share_2> ...` to authenticate every byte in RAM with zero plaintext written to disk.
 3. If a single share fails verification while at least $T$ intact shares remain, restore the vault on an offline machine and generate a fresh set of shares (rotating the master key and bundle ID) onto healthy media.
 
 ### SOP C: Bit-for-Bit Post-Restore Verification (Optional Drill)
@@ -247,8 +251,10 @@ Empty output from `diff -rq` confirms 100% bit-for-bit identical recovery.
 | Common Error | Cause | Resolution |
 | :--- | :--- | :--- |
 | `Symlinks are not currently supported in source directories` | Source tree contains a symlink or Windows NTFS junction. | Remove or replace the symlink with a regular file/directory before splitting. |
+| `Source file modified during archiving` | A file inside `--input` changed size, timestamps, or identity while being read. | Close apps writing to `--input` and re-run `split`. |
 | `Unsafe output location: choose a directory outside the source directory tree` | `--output` is equal to or inside `--input`. | Point `--output` to a sibling or separate directory. |
 | `Output already exists. Nothing was overwritten` | Target `.ombracrx` or manifest file already exists. | Choose a new `--name` or an empty `--output` directory. |
 | `Insufficient disk space on destination drive` | Destination has less free space than $N \times \text{estimated share size}$. | Free up space, reduce `--shares`, or write to a larger drive. |
 | `Share mismatch: selected files do not belong to the same bundle` | Mixed shares from two different split runs. | Run `ombracrux-cli inspect` on individual files and match by `Bundle ID`. |
-| `Unsupported share format version` | Attempting to open a pre-`v5` legacy share. | Use the matching legacy version to restore, then re-split with `v0.3.0`. |
+| `Skipped cleanup: directory is currently in use` | Another Ombracrux CLI or GUI job holds `.ombracrux.lock` on `--dir`. | Wait for the active job to finish, then re-run `clean`. |
+| `Unsupported share format version` | Attempting to open a pre-`v5` legacy share. | Use the matching legacy version to restore, then re-split with `v0.4.1-beta`. |
