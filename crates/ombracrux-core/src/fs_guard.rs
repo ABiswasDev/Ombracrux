@@ -1,7 +1,9 @@
 use rand::RngCore;
+use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 const fn libc_o_nofollow() -> i32 {
@@ -73,6 +75,209 @@ pub fn ensure_real_directory(path: &Path, label: &str) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             format!("The {label} must be an existing directory"),
         ));
+    }
+
+    Ok(())
+}
+
+/// Flushes directory metadata to durable storage on Unix so newly created or
+/// renamed entries survive sudden power loss.
+///
+/// On filesystems that do not support `fsync` on directory descriptors (returning
+/// `InvalidInput` or `Unsupported`), this degrades gracefully to `Ok(())`.
+/// On Windows, directory handles cannot be flushed without privileged write access,
+/// so this validates the directory and returns `Ok(())`.
+pub fn sync_directory(dir: &Path) -> io::Result<()> {
+    ensure_real_directory(dir, "directory")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir_handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc_o_nofollow())
+            .open(dir)?;
+
+        let handle_meta = dir_handle.metadata()?;
+        if is_symlink_or_reparse(&handle_meta) || !handle_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Target changed from a directory before sync: {}",
+                    dir.display()
+                ),
+            ));
+        }
+
+        match dir_handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
+fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&sym_meta) || !sym_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to sync non-regular file or symlink: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc_o_nofollow())
+            .open(path)?;
+        let open_meta = file.metadata()?;
+        if is_symlink_or_reparse(&open_meta) || !open_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Entry changed from regular file before sync: {}",
+                    path.display()
+                ),
+            ));
+        }
+        file.sync_all()
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => {
+                let open_meta = file.metadata()?;
+                if is_symlink_or_reparse(&open_meta) || !open_meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Entry changed from regular file before sync: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                file.sync_all()
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && sym_meta.permissions().readonly() =>
+            {
+                // FlushFileBuffers requires write access on Windows; read-only
+                // extracted files cannot be reopened for write without altering ACLs.
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = File::open(path)?;
+        file.sync_all()
+    }
+}
+
+/// Recursively syncs all regular files (in parallel so filesystems like ext4/jbd2
+/// can group-commit barriers) and all directories bottom-up inside `root` without
+/// ever following symlinks or reparse points.
+pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Operation cancelled by user",
+        ));
+    }
+
+    ensure_real_directory(root, "staging directory")?;
+
+    let mut dirs_to_walk = vec![root.to_path_buf()];
+    let mut dirs_to_sync = Vec::new();
+    let mut files_to_sync = Vec::new();
+
+    while let Some(current_dir) = dirs_to_walk.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+
+        dirs_to_sync.push(current_dir.clone());
+
+        for entry_res in fs::read_dir(&current_dir)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Operation cancelled by user",
+                ));
+            }
+
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+
+            if is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Unexpected symlink encountered while syncing restored tree: {}",
+                        path.display()
+                    ),
+                ));
+            }
+
+            if meta.is_dir() {
+                dirs_to_walk.push(path);
+            } else if meta.file_type().is_file() {
+                files_to_sync.push(path);
+            }
+        }
+    }
+
+    files_to_sync.par_iter().try_for_each(|path| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        sync_regular_file_no_symlinks(path)
+    })?;
+
+    // Sync child directories before parent directories so directory entries
+    // reach disk bottom-up prior to the final rename.
+    for dir in dirs_to_sync.into_iter().rev() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        sync_directory(&dir)?;
     }
 
     Ok(())
@@ -479,4 +684,50 @@ pub fn create_private_staging_dir(output_root: &Path) -> io::Result<(PathBuf, Pa
         io::ErrorKind::AlreadyExists,
         "Could not create a unique restoration staging directory",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sync_tree_and_directory_succeed_on_nested_files() {
+        let temp = tempdir().unwrap();
+        let nested = temp.path().join("a").join("b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(temp.path().join("root.txt"), b"root").unwrap();
+        fs::write(nested.join("leaf.bin"), b"leaf").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        sync_tree_no_symlinks(temp.path(), &cancel).unwrap();
+        sync_directory(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn sync_tree_stops_when_cancelled() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("file.txt"), b"hello").unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let err = sync_tree_no_symlinks(temp.path(), &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_tree_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let outside = temp.path().join("outside.txt");
+        let staged = temp.path().join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, staged.join("bad_link")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let err = sync_tree_no_symlinks(&staged, &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }

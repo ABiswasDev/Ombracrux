@@ -2,6 +2,7 @@ use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
 use crate::format::CipherSuite;
 use crate::fs_guard::{
     create_private_staging_dir, ensure_real_directory, path_entry_exists, remove_dir_no_symlinks,
+    sync_directory, sync_tree_no_symlinks,
 };
 use crate::hygiene::DirectoryHygieneLock;
 use crate::tar_policy::TarPolicyValidator;
@@ -323,7 +324,7 @@ impl<R: Read> Read for DecryptReader<'_, R> {
 
 /// Restores an archive into a private staging directory with cooperative
 /// cancellation support, unified TAR policy enforcement, cross-process
-/// hygiene locking, and classified failure causes.
+/// hygiene locking, durable staged syncing, and classified failure causes.
 pub fn restore_pipeline_classified_cancellable<R: Read>(
     share_file: R,
     cipher_suite: CipherSuite,
@@ -341,8 +342,8 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         .map_err(RestoreError::Destination)?;
 
     // Hold a shared directory coordination lock for the entire staging,
-    // extraction, cleanup, and final rename lifecycle so concurrent Hygiene
-    // runs cannot touch active staging directories.
+    // extraction, syncing, cleanup, and final rename lifecycle so concurrent
+    // Hygiene runs cannot touch active staging directories.
     let _hygiene_lock = DirectoryHygieneLock::acquire_shared(output_root)
         .map_err(|error| RestoreError::Destination(io::Error::other(error.to_string())))?;
 
@@ -419,6 +420,16 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         return Err(RestoreError::Cancelled);
     }
 
+    // Flush restored file contents and staged directories before atomic rename
+    // so sudden power loss cannot expose zero-length or missing files.
+    if let Err(error) = sync_tree_no_symlinks(&staging_path, cancel) {
+        let _ = remove_dir_no_symlinks(&staging_path);
+        if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+            return Err(RestoreError::Cancelled);
+        }
+        return Err(RestoreError::Destination(error));
+    }
+
     if path_entry_exists(&final_path).unwrap_or(true) {
         let _ = remove_dir_no_symlinks(&staging_path);
 
@@ -430,6 +441,11 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
 
     if let Err(error) = fs::rename(&staging_path, &final_path) {
         let _ = remove_dir_no_symlinks(&staging_path);
+        return Err(RestoreError::Destination(error));
+    }
+
+    // Persist the published rename entry in the parent directory on Unix.
+    if let Err(error) = sync_directory(output_root) {
         return Err(RestoreError::Destination(error));
     }
 
@@ -477,4 +493,78 @@ pub fn restore_pipeline<R: Read>(
         output_root,
     )
     .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::ShareHeader;
+    use crate::shares::reconstruct_key;
+    use crate::split::split_directory;
+    use std::io::Cursor;
+    use std::time::Instant;
+    use tempfile::tempdir;
+
+    #[test]
+    #[ignore = "Run explicitly to benchmark durability fsync overhead on local storage"]
+    fn benchmark_restore_durability_overhead() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src_250");
+        for dir_idx in 0..10 {
+            let sub = src.join(format!("dir_{dir_idx:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for file_idx in 0..25 {
+                fs::write(
+                    sub.join(format!("file_{file_idx:02}.txt")),
+                    vec![b'x'; 2048],
+                )
+                .unwrap();
+            }
+        }
+
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        split_directory(
+            &src,
+            vec![&mut s1, &mut s2],
+            2,
+            2,
+            CipherSuite::XChaCha20Poly1305,
+        )
+        .unwrap();
+
+        let mut c1 = Cursor::new(s1.as_slice());
+        let mut c2 = Cursor::new(s2.as_slice());
+        let h1 = ShareHeader::read_from(&mut c1).unwrap();
+        let h2 = ShareHeader::read_from(&mut c2).unwrap();
+        let offset = c1.position() as usize;
+        let master_key =
+            reconstruct_key(&[&h1.ssss_share_data, &h2.ssss_share_data], 2, 32).unwrap();
+
+        let payload = &s1[offset..];
+        let dest_durable = temp.path().join("out_durable");
+        fs::create_dir(&dest_durable).unwrap();
+
+        let t0 = Instant::now();
+        let restored = restore_pipeline_classified(
+            Cursor::new(payload),
+            h1.cipher_suite,
+            &master_key,
+            h1.bundle_id,
+            h1.base_nonce_prefix,
+            &dest_durable,
+        )
+        .unwrap();
+        let durable_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let cancel = AtomicBool::new(false);
+        sync_tree_no_symlinks(&restored, &cancel).unwrap();
+        sync_directory(&dest_durable).unwrap();
+        let sync_only_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "250 small files (10 dirs): full durable restore = {durable_ms:.1} ms, parallel tree+dir sync alone = {sync_only_ms:.1} ms"
+        );
+    }
 }

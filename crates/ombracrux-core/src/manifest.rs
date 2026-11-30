@@ -1,8 +1,10 @@
 use crate::format::{CipherSuite, ShareHeader};
+use crate::fs_guard::{ensure_real_directory, path_entry_exists, sync_directory};
 use anyhow::{anyhow, Result};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -328,18 +330,105 @@ pub fn render_recovery_card_html(manifest: &RecoveryManifest) -> String {
     )
 }
 
-/// Writes `<vault_name>.manifest.json` and `<vault_name>.recovery-card.html` into `output_dir`,
-/// refusing to overwrite any existing file.
+fn create_staged_temp_file(output_dir: &Path, contents: &[u8]) -> Result<PathBuf> {
+    let mut rng = rand::thread_rng();
+
+    for _ in 0..32 {
+        let mut random_bytes = [0u8; 8];
+        rng.fill_bytes(&mut random_bytes);
+        // Reuse the `.ombracrux-*.partial` naming pattern so Hygiene recognizes
+        // and cleans up any file orphaned by sudden power loss.
+        let temp_path =
+            output_dir.join(format!(".ombracrux-meta-{}.partial", to_hex(&random_bytes)));
+
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(contents).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(anyhow!(
+                        "Failed writing temporary recovery file {}: {error}",
+                        temp_path.display()
+                    ));
+                }
+                return Ok(temp_path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(anyhow!(
+                    "Could not create temporary recovery file in {}: {error}",
+                    output_dir.display()
+                ));
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "Could not allocate a unique temporary recovery file in {}",
+        output_dir.display()
+    ))
+}
+
+fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Result<()> {
+    if path_entry_exists(final_path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Refusing to overwrite existing recovery file: {}",
+                final_path.display()
+            ),
+        ));
+    }
+
+    match fs::hard_link(temp_path, final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temp_path);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            // Filesystems such as FAT32/exFAT do not support hard links; fall
+            // back to a verified rename after rechecking the destination.
+            if path_entry_exists(final_path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Refusing to overwrite existing recovery file: {}",
+                        final_path.display()
+                    ),
+                ));
+            }
+            fs::rename(temp_path, final_path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes `<vault_name>.manifest.json` and `<vault_name>.recovery-card.html` into `output_dir`
+/// via synced temporary files and directory metadata syncing, refusing to overwrite existing files.
 pub fn write_recovery_files(
     output_dir: &Path,
     vault_name: &str,
     share_paths: &[PathBuf],
 ) -> Result<GeneratedRecoveryFiles> {
+    ensure_real_directory(output_dir, "manifest output directory")?;
+
     let manifest_path = output_dir.join(format!("{vault_name}.manifest.json"));
     let html_card_path = output_dir.join(format!("{vault_name}.recovery-card.html"));
 
     for target in [&manifest_path, &html_card_path] {
-        if fs::symlink_metadata(target).is_ok() {
+        if path_entry_exists(target)? {
             return Err(anyhow!(
                 "Refusing to overwrite existing recovery file: {}",
                 target.display()
@@ -351,35 +440,39 @@ pub fn write_recovery_files(
     let json_bytes = render_manifest_json(&manifest);
     let html_bytes = render_recovery_card_html(&manifest);
 
-    let mut json_file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&manifest_path)
-        .map_err(|e| anyhow!("Could not create {}: {e}", manifest_path.display()))?;
-    json_file
-        .write_all(json_bytes.as_bytes())
-        .and_then(|_| json_file.sync_all())
-        .map_err(|e| {
-            let _ = fs::remove_file(&manifest_path);
-            anyhow!("Failed writing {}: {e}", manifest_path.display())
-        })?;
+    let json_tmp = create_staged_temp_file(output_dir, json_bytes.as_bytes())?;
+    let html_tmp = match create_staged_temp_file(output_dir, html_bytes.as_bytes()) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = fs::remove_file(&json_tmp);
+            return Err(error);
+        }
+    };
 
-    let mut html_file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(&html_card_path)
-        .map_err(|e| {
-            let _ = fs::remove_file(&manifest_path);
-            anyhow!("Could not create {}: {e}", html_card_path.display())
-        })?;
-    html_file
-        .write_all(html_bytes.as_bytes())
-        .and_then(|_| html_file.sync_all())
-        .map_err(|e| {
-            let _ = fs::remove_file(&manifest_path);
-            let _ = fs::remove_file(&html_card_path);
-            anyhow!("Failed writing {}: {e}", html_card_path.display())
-        })?;
+    if let Err(error) = publish_staged_file_noclobber(&json_tmp, &manifest_path) {
+        let _ = fs::remove_file(&json_tmp);
+        let _ = fs::remove_file(&html_tmp);
+        return Err(anyhow!(
+            "Could not publish {}: {error}",
+            manifest_path.display()
+        ));
+    }
+
+    if let Err(error) = publish_staged_file_noclobber(&html_tmp, &html_card_path) {
+        let _ = fs::remove_file(&html_tmp);
+        let _ = fs::remove_file(&manifest_path);
+        return Err(anyhow!(
+            "Could not publish {}: {error}",
+            html_card_path.display()
+        ));
+    }
+
+    sync_directory(output_dir).map_err(|error| {
+        anyhow!(
+            "Failed syncing directory metadata for recovery files in {}: {error}",
+            output_dir.display()
+        )
+    })?;
 
     Ok(GeneratedRecoveryFiles {
         manifest_path,
@@ -424,6 +517,15 @@ mod tests {
             let generated = write_recovery_files(&out, &vault_name, &share_paths).unwrap();
             assert!(generated.manifest_path.exists());
             assert!(generated.html_card_path.exists());
+
+            // No temporary `.partial` staging files may remain after publication.
+            for entry in fs::read_dir(&out).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.ends_with(".partial"),
+                    "unexpected leftover partial file: {name}"
+                );
+            }
 
             let json_text = fs::read_to_string(&generated.manifest_path).unwrap();
             let html_text = fs::read_to_string(&generated.html_card_path).unwrap();
@@ -475,5 +577,31 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;&amp;&quot;test&quot;"));
         assert!(json.contains("Vault_<script>&\\\"test\\\""));
+    }
+
+    #[test]
+    fn write_recovery_files_refuses_overwrite_without_leaving_partials() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        let out = temp.path().join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(src.join("data.txt"), b"payload").unwrap();
+
+        let share_paths: Vec<PathBuf> = (1..=2)
+            .map(|i| out.join(format!("NoOverwrite.part{i}.ombracrx")))
+            .collect();
+        let files: Vec<File> = share_paths
+            .iter()
+            .map(|p| File::create(p).unwrap())
+            .collect();
+        split_directory(&src, files, 2, 2, CipherSuite::XChaCha20Poly1305).unwrap();
+
+        let existing_html = out.join("NoOverwrite.recovery-card.html");
+        fs::write(&existing_html, b"existing card").unwrap();
+
+        assert!(write_recovery_files(&out, "NoOverwrite", &share_paths).is_err());
+        assert_eq!(fs::read(&existing_html).unwrap(), b"existing card");
+        assert!(!out.join("NoOverwrite.manifest.json").exists());
     }
 }

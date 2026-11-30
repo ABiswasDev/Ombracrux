@@ -12,7 +12,7 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 use ombracrux_core::crypto::CHUNK_SIZE;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
-use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists};
+use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists, sync_directory};
 use ombracrux_core::hygiene::{DirectoryHygieneLock, clean_hygiene_dir, scan_hygiene_dir};
 use ombracrux_core::manifest::write_recovery_files;
 use ombracrux_core::preflight::{PreflightReport, scan_preflight};
@@ -531,6 +531,21 @@ impl ShareOutputTransaction {
                         rollback_errors.join("; ")
                     ));
                 }
+            }
+        }
+
+        // Persist published directory entries to durable storage on Unix.
+        let mut synced_parents = HashSet::new();
+        for published in &self.published_paths {
+            if let Some(parent) = published.parent()
+                && synced_parents.insert(parent.to_path_buf())
+            {
+                sync_directory(parent).map_err(|error| {
+                    format!(
+                        "Failed syncing output directory metadata {}: {error}",
+                        parent.display()
+                    )
+                })?;
             }
         }
 
