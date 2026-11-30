@@ -1,0 +1,9 @@
+# Reviewed cargo-audit exception policy for Ombracrux.
+[advisories]
+ignore = [
+    # Transitive Linux GUI dependency pinned by Tauri v2's GTK3 stack
+    # (tauri -> gtk 0.18 / webkit2gtk 2.0 -> glib 0.18.5).
+    # Ombracrux does not call glib::VariantStrIter directly.
+    # Re-evaluate whenever Tauri moves off gtk-rs 0.18 / glib < 0.20.
+    "RUSTSEC-2024-0429",
+]

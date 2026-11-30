@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use sharks::{Share, Sharks};
+use blahaj::{Share, Sharks};
 pub use zeroize::Zeroizing;
 
 /// Allows `reconstruct_key` to borrow Shamir fragments directly from
@@ -52,9 +52,9 @@ fn validate_key_len(key_len: usize) -> Result<()> {
 /// using Shamir's Secret Sharing over GF(2^8), requiring at least `threshold`
 /// shares to reconstruct.
 ///
-/// Returned fragment buffers are wrapped in `Zeroizing<Vec<u8>>`. Note that
-/// intermediate allocations made internally by the `sharks` crate remain
-/// outside Ombracrux's direct control.
+/// Uses `blahaj` (patched fork of `sharks` resolving RUSTSEC-2024-0398) with
+/// its `zeroize` feature enabled, and wraps every returned fragment buffer in
+/// `Zeroizing<Vec<u8>>`.
 pub fn split_key(key: &[u8], threshold: u8, total_shares: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     validate_key_len(key.len())?;
 

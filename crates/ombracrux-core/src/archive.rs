@@ -3,8 +3,8 @@ use crate::fs_guard::{
 };
 
 use std::fmt;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -131,6 +131,238 @@ impl Write for ChannelWriter {
     }
 }
 
+struct VerifiedFileReader<'a, F: FnOnce()> {
+    file: &'a mut File,
+    path: &'a Path,
+    expected_size: u64,
+    bytes_read: u64,
+    cancel: &'a AtomicBool,
+    on_first_read: Option<F>,
+}
+
+impl<F: FnOnce()> Read for VerifiedFileReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+
+        let count = self.file.read(buf)?;
+
+        if count == 0 {
+            if self.bytes_read < self.expected_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Source file was truncated during archiving (expected {} bytes, read {}): {}",
+                        self.expected_size,
+                        self.bytes_read,
+                        self.path.display()
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+
+        self.bytes_read = self.bytes_read.checked_add(count as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Source file read length overflow: {}", self.path.display()),
+            )
+        })?;
+
+        if self.bytes_read > self.expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Source file grew during archiving (expected {} bytes): {}",
+                    self.expected_size,
+                    self.path.display()
+                ),
+            ));
+        }
+
+        if let Some(hook) = self.on_first_read.take() {
+            hook();
+        }
+
+        Ok(count)
+    }
+}
+
+/// Appends a regular file using a best-effort per-file consistency check:
+/// captures open-handle metadata, verifies the exact byte count read into the
+/// TAR stream, probes for unexpected growth at EOF, and rechecks both handle
+/// and path metadata after reading. This detects common mid-split mutations
+/// (truncation, growth, timestamp updates, and path swaps) but is not a
+/// filesystem snapshot.
+fn append_verified_file_with_hook<W: Write, F: FnOnce()>(
+    archive: &mut tar::Builder<W>,
+    rel_path: &Path,
+    entry_path: &Path,
+    cancel: &AtomicBool,
+    on_first_read: Option<F>,
+) -> io::Result<()> {
+    let mut file = open_verified_regular_file(entry_path)?;
+    let pre_meta = file.metadata()?;
+
+    if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Source entry changed to a non-regular file during archiving: {}",
+                entry_path.display()
+            ),
+        ));
+    }
+
+    let expected_size = pre_meta.len();
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(&pre_meta);
+
+    let bytes_read = {
+        let mut reader = VerifiedFileReader {
+            file: &mut file,
+            path: entry_path,
+            expected_size,
+            bytes_read: 0,
+            cancel,
+            on_first_read,
+        };
+        archive.append_data(&mut header, rel_path, &mut reader)?;
+        reader.bytes_read
+    };
+
+    if bytes_read != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Source file size changed during archiving (expected {} bytes, read {}): {}",
+                expected_size,
+                bytes_read,
+                entry_path.display()
+            ),
+        ));
+    }
+
+    let mut extra_probe = Zeroizing::new([0u8; 1]);
+    if file.read(&mut extra_probe[..])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Source file grew during archiving (expected {} bytes): {}",
+                expected_size,
+                entry_path.display()
+            ),
+        ));
+    }
+
+    // 1. Check open-handle size and modification time first for in-place edits.
+    let post_meta = file.metadata()?;
+    if is_symlink_or_reparse(&post_meta)
+        || !post_meta.is_file()
+        || post_meta.len() != expected_size
+        || post_meta.modified().ok() != pre_meta.modified().ok()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Source file was modified during archiving: {}",
+                entry_path.display()
+            ),
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if post_meta.last_write_time() != pre_meta.last_write_time()
+            || post_meta.file_size() != pre_meta.file_size()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Source file was modified during archiving: {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+    }
+
+    // 2. Re-verify the path entry to catch atomic rename/unlink replacements
+    //    before checking Unix ctime (which also changes when an open inode is unlinked).
+    let post_path_meta = fs::symlink_metadata(entry_path).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Source file disappeared or could not be re-verified after archiving ({error}): {}",
+                entry_path.display()
+            ),
+        )
+    })?;
+
+    if is_symlink_or_reparse(&post_path_meta) || !post_path_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Detected concurrent file replacement during archiving: {}",
+                entry_path.display()
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_path_meta.dev() != pre_meta.dev() || post_path_meta.ino() != pre_meta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Detected concurrent file replacement during archiving: {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if post_path_meta.creation_time() != pre_meta.creation_time()
+            || post_path_meta.last_write_time() != pre_meta.last_write_time()
+            || post_path_meta.file_size() != pre_meta.file_size()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Detected concurrent file replacement during archiving: {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+    }
+
+    // 3. Catch same-inode metadata or timestamp-preserving edits on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_meta.ctime() != pre_meta.ctime() || post_meta.ctime_nsec() != pre_meta.ctime_nsec()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Source file metadata changed during archiving: {}",
+                    entry_path.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn append_directory_no_symlinks<W: Write>(
     archive: &mut tar::Builder<W>,
     root_dir: &Path,
@@ -194,8 +426,13 @@ fn append_directory_no_symlinks<W: Write>(
             archive.append_dir(rel_path, &entry_path)?;
             append_directory_no_symlinks(archive, root_dir, &entry_path, cancel)?;
         } else if file_type.is_file() {
-            let mut file = open_verified_regular_file(&entry_path)?;
-            archive.append_file(rel_path, &mut file)?;
+            append_verified_file_with_hook::<W, fn()>(
+                archive,
+                rel_path,
+                &entry_path,
+                cancel,
+                None,
+            )?;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -211,7 +448,7 @@ fn append_directory_no_symlinks<W: Write>(
 }
 
 /// Builds a TAR archive directly into a bounded in-memory channel with
-/// cooperative cancellation support.
+/// cooperative cancellation support and best-effort per-file mutation checks.
 ///
 /// No plaintext TAR file is created on disk, and symbolic links are
 /// strictly rejected during traversal. The receiver must require an
@@ -290,6 +527,7 @@ pub fn stream_directory_to_memory(src_dir: &Path, chunk_size: usize) -> Receiver
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
 
     #[test]
@@ -320,6 +558,136 @@ mod tests {
 
         assert!(saw_cancelled);
         assert!(!saw_end);
+    }
+
+    #[test]
+    fn archive_detects_file_truncated_during_reading() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("mutated_truncate.bin");
+        fs::write(&file_path, vec![0xAAu8; 16 * 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut archive = tar::Builder::new(Vec::new());
+        let path_for_hook = file_path.clone();
+
+        let err = append_verified_file_with_hook(
+            &mut archive,
+            Path::new("mutated_truncate.bin"),
+            &file_path,
+            &cancel,
+            Some(move || {
+                let f = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path_for_hook)
+                    .unwrap();
+                f.set_len(4 * 1024).unwrap();
+            }),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("truncated during archiving"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn archive_detects_file_extended_during_reading() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("mutated_grow.bin");
+        fs::write(&file_path, vec![0xBBu8; 16 * 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut archive = tar::Builder::new(Vec::new());
+        let path_for_hook = file_path.clone();
+
+        let err = append_verified_file_with_hook(
+            &mut archive,
+            Path::new("mutated_grow.bin"),
+            &file_path,
+            &cancel,
+            Some(move || {
+                let mut f = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path_for_hook)
+                    .unwrap();
+                f.write_all(&[0xCCu8; 4096]).unwrap();
+            }),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("grew during archiving"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn archive_detects_same_size_in_place_modification_during_reading() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("mutated_inplace.bin");
+        fs::write(&file_path, vec![0x11u8; 16 * 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut archive = tar::Builder::new(Vec::new());
+        let path_for_hook = file_path.clone();
+
+        let err = append_verified_file_with_hook(
+            &mut archive,
+            Path::new("mutated_inplace.bin"),
+            &file_path,
+            &cancel,
+            Some(move || {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path_for_hook)
+                    .unwrap();
+                f.write_all(&[0x22u8; 16]).unwrap();
+                let shifted = SystemTime::now() + Duration::from_secs(5);
+                f.set_modified(shifted).unwrap();
+            }),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("modified during archiving")
+                || err
+                    .to_string()
+                    .contains("metadata changed during archiving"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_detects_atomic_path_replacement_during_reading() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("replaced.bin");
+        let replacement_path = temp.path().join("replacement.tmp");
+        fs::write(&file_path, vec![0x33u8; 16 * 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut archive = tar::Builder::new(Vec::new());
+        let target_for_hook = file_path.clone();
+        let replacement_for_hook = replacement_path.clone();
+
+        let err = append_verified_file_with_hook(
+            &mut archive,
+            Path::new("replaced.bin"),
+            &file_path,
+            &cancel,
+            Some(move || {
+                fs::write(&replacement_for_hook, vec![0x44u8; 16 * 1024]).unwrap();
+                fs::rename(&replacement_for_hook, &target_for_hook).unwrap();
+            }),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Detected concurrent file replacement during archiving"),
+            "unexpected error: {err}"
+        );
     }
 
     #[cfg(unix)]

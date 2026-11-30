@@ -39,7 +39,7 @@ opt-level = 3
 [profile.dev.package.hkdf]
 opt-level = 3
 
-[profile.dev.package.sharks]
+[profile.dev.package.blahaj]
 opt-level = 3
 
 [profile.release]

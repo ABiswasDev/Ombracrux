@@ -7,7 +7,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 [dependencies]
 chacha20poly1305 = "0.10"
 aes-gcm-siv = "0.11"
-sharks = "0.5"
+blahaj = { version = "0.7", features = ["zeroize"] }
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
 thiserror = "1.0"
 anyhow = "1.0"
