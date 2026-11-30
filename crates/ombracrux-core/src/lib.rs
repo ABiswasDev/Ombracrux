@@ -8,6 +8,8 @@ pub mod preflight;
 pub mod restore;
 pub mod shares;
 pub mod split;
+pub mod tar_policy;
 pub mod verify;
 
 pub use format::CipherSuite;
+pub use hygiene::DirectoryHygieneLock;

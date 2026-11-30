@@ -48,7 +48,7 @@ pub fn split_directory_cancellable<W: Write>(
 
     let key_shares = split_key(&master_key, threshold, total_shares)?;
 
-    for (index, file) in output_files.iter_mut().enumerate() {
+    for (index, (file, share_fragment)) in output_files.iter_mut().zip(key_shares).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("Operation cancelled by user"));
         }
@@ -65,11 +65,12 @@ pub fn split_directory_cancellable<W: Write>(
             threshold,
             share_index,
             base_nonce_prefix,
-            ssss_share_data: key_shares[index].clone(),
+            ssss_share_data: share_fragment,
             header_auth: [0u8; 32],
         };
 
         // Each share authenticates its own metadata, cipher suite, and Shamir fragment.
+        // Moving `share_fragment` avoids cloning and wipes it as soon as `header` drops.
         header.sign(&master_key)?;
         header.write_to(&mut *file)?;
     }

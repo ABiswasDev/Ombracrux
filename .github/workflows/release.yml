@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 jobs:
   create-release:
@@ -172,3 +171,48 @@ jobs:
             target/release/bundle/nsis/*.exe
             target/release/bundle/dmg/*.dmg
           if-no-files-found: error
+
+  complete-release-checksums:
+    needs: [create-release, publish-tauri]
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Ensure Every Uploaded Draft Asset Has a Matching SHA-256 File
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_ID="${{ needs.create-release.outputs.release_id }}"
+          mkdir -p dist-missing-checksums
+
+          ASSETS_JSON=$(gh api "/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100")
+          mapfile -t ALL_NAMES < <(printf '%s\n' "$ASSETS_JSON" | jq -r '.[].name')
+
+          if [ "${#ALL_NAMES[@]}" -eq 0 ]; then
+            echo "Error: Draft release ${RELEASE_ID} has no uploaded assets."
+            exit 1
+          fi
+
+          while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
+            if [[ "$ASSET_NAME" == *.sha256 ]]; then
+              continue
+            fi
+
+            EXPECTED_SHA="${ASSET_NAME}.sha256"
+            if printf '%s\n' "${ALL_NAMES[@]}" | grep -Fxq "$EXPECTED_SHA"; then
+              echo "OK: ${EXPECTED_SHA} already present"
+              continue
+            fi
+
+            echo "Generating missing checksum for ${ASSET_NAME}..."
+            gh api \
+              -H "Accept: application/octet-stream" \
+              "/repos/${{ github.repository }}/releases/assets/${ASSET_ID}" \
+              > "dist-missing-checksums/${ASSET_NAME}"
+
+            (cd dist-missing-checksums && sha256sum "${ASSET_NAME}" > "${EXPECTED_SHA}")
+            test -s "dist-missing-checksums/${EXPECTED_SHA}"
+            gh release upload "${{ github.ref_name }}" "dist-missing-checksums/${EXPECTED_SHA}" --clobber
+          done < <(printf '%s\n' "$ASSETS_JSON" | jq -r '.[] | "\(.id)\t\(.name)"')

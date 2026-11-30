@@ -2,6 +2,7 @@ use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::fmt;
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
@@ -105,7 +106,6 @@ impl CipherSuite {
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct ShareHeader {
     pub magic: [u8; 8],
     pub version: u16,
@@ -115,8 +115,28 @@ pub struct ShareHeader {
     pub threshold: u8,
     pub share_index: u8,
     pub base_nonce_prefix: [u8; 16],
-    pub ssss_share_data: Vec<u8>,
+    pub ssss_share_data: Zeroizing<Vec<u8>>,
     pub header_auth: [u8; 32],
+}
+
+impl fmt::Debug for ShareHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareHeader")
+            .field("magic", &self.magic)
+            .field("version", &self.version)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("bundle_id", &self.bundle_id)
+            .field("total_shares", &self.total_shares)
+            .field("threshold", &self.threshold)
+            .field("share_index", &self.share_index)
+            .field("base_nonce_prefix", &self.base_nonce_prefix)
+            .field(
+                "ssss_share_data",
+                &format_args!("<REDACTED ({} bytes)>", self.ssss_share_data.len()),
+            )
+            .field("header_auth", &self.header_auth)
+            .finish()
+    }
 }
 
 impl ShareHeader {
@@ -311,7 +331,7 @@ impl ShareHeader {
             ));
         }
 
-        let mut ssss_share_data = vec![0u8; share_len];
+        let mut ssss_share_data = Zeroizing::new(vec![0u8; share_len]);
         reader.read_exact(&mut ssss_share_data)?;
 
         let mut header_auth = [0u8; 32];
@@ -350,9 +370,19 @@ mod tests {
             threshold: 3,
             share_index: 1,
             base_nonce_prefix: [7u8; 16],
-            ssss_share_data: vec![1u8; suite.expected_ssss_share_len()],
+            ssss_share_data: Zeroizing::new(vec![1u8; suite.expected_ssss_share_len()]),
             header_auth: [0u8; 32],
         }
+    }
+
+    #[test]
+    fn share_header_debug_redacts_shamir_fragment() {
+        let mut header = sample_header(CipherSuite::XChaCha20Poly1305);
+        header.ssss_share_data = Zeroizing::new(vec![0xAB; 33]);
+
+        let rendered = format!("{header:?}");
+        assert!(rendered.contains("<REDACTED (33 bytes)>"));
+        assert!(!rendered.contains("171, 171, 171"));
     }
 
     #[test]

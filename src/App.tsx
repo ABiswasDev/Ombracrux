@@ -85,12 +85,14 @@ interface HygieneScanPayload {
   target_dir: string;
   artifacts: HygieneArtifact[];
   total_bytes: number;
+  active_operation: boolean;
 }
 
 interface HygieneCleanPayload {
   removed_count: number;
   reclaimed_bytes: number;
   skipped_count: number;
+  active_operation: boolean;
 }
 
 const STREAM_CHUNK_SIZE = 1024 * 1024;
@@ -371,11 +373,17 @@ function App() {
     setHygieneMsg("");
     try {
       const res = await invoke<HygieneCleanPayload>("clean_hygiene", { targetDir: hygieneDir });
-      setHygieneMsg(
-        `Removed ${res.removed_count} orphaned artifact${res.removed_count === 1 ? "" : "s"} (${formatBytes(res.reclaimed_bytes)} reclaimed)${
-          res.skipped_count > 0 ? `, skipped ${res.skipped_count}.` : "."
-        }`
-      );
+      if (res.active_operation) {
+        setHygieneError(
+          `Skipped cleanup: an active Ombracrux split or restore operation is currently using this folder (${res.skipped_count} temporary artifact${res.skipped_count === 1 ? "" : "s"} left untouched).`
+        );
+      } else {
+        setHygieneMsg(
+          `Removed ${res.removed_count} orphaned artifact${res.removed_count === 1 ? "" : "s"} (${formatBytes(res.reclaimed_bytes)} reclaimed)${
+            res.skipped_count > 0 ? `, skipped ${res.skipped_count}.` : "."
+          }`
+        );
+      }
       const refreshed = await invoke<HygieneScanPayload>("scan_hygiene", { targetDir: hygieneDir });
       setHygieneScan(refreshed);
     } catch (err) {
@@ -1116,9 +1124,17 @@ function App() {
 
             {hygieneScan && (
               <div className="hygiene-results">
+                {hygieneScan.active_operation && (
+                  <div className="preflight-warning">
+                    Directory in use: another Ombracrux split or restore process currently holds the
+                    coordination lock. Cleanup is disabled until that operation finishes.
+                  </div>
+                )}
+
                 <div className="hygiene-summary">
                   <span>
-                    Found <strong>{hygieneScan.artifacts.length}</strong> orphaned artifact
+                    Found <strong>{hygieneScan.artifacts.length}</strong>{" "}
+                    {hygieneScan.active_operation ? "temporary" : "orphaned"} artifact
                     {hygieneScan.artifacts.length === 1 ? "" : "s"}
                   </span>
                   <span>Reclaimable: {formatBytes(hygieneScan.total_bytes)}</span>
@@ -1150,8 +1166,8 @@ function App() {
 
             <div className="field-hint">
               Safe scope: Never touches completed <code>.ombracrx</code> shares, recovery manifests,
-              or user files, and skips symbolic links. Uses standard OS unlinking (does not guarantee
-              physical flash block erasure).
+              active locked runs, or user files, and skips symbolic links. Uses standard OS
+              unlinking (does not guarantee physical flash block erasure).
             </div>
 
             <div className="modal-actions">
@@ -1167,7 +1183,12 @@ function App() {
                 type="button"
                 className="primary-btn"
                 onClick={handleCleanHygiene}
-                disabled={hygieneBusy || !hygieneScan || hygieneScan.artifacts.length === 0}
+                disabled={
+                  hygieneBusy ||
+                  !hygieneScan ||
+                  hygieneScan.active_operation ||
+                  hygieneScan.artifacts.length === 0
+                }
               >
                 {hygieneBusy ? "Cleaning..." : "Clean Orphaned Artifacts"}
               </button>

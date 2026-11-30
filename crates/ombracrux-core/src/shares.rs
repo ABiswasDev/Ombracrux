@@ -2,6 +2,42 @@ use anyhow::{anyhow, Result};
 use sharks::{Share, Sharks};
 pub use zeroize::Zeroizing;
 
+/// Allows `reconstruct_key` to borrow Shamir fragments directly from
+/// `Zeroizing<Vec<u8>>`, slices, or vectors without cloning secret bytes.
+pub trait AsShareBytes {
+    fn as_share_bytes(&self) -> &[u8];
+}
+
+impl AsShareBytes for Zeroizing<Vec<u8>> {
+    fn as_share_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsShareBytes for &Zeroizing<Vec<u8>> {
+    fn as_share_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsShareBytes for Vec<u8> {
+    fn as_share_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsShareBytes for &Vec<u8> {
+    fn as_share_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsShareBytes for &[u8] {
+    fn as_share_bytes(&self) -> &[u8] {
+        self
+    }
+}
+
 fn validate_key_len(key_len: usize) -> Result<()> {
     if key_len != 32 && key_len != 64 {
         return Err(anyhow!(
@@ -15,7 +51,11 @@ fn validate_key_len(key_len: usize) -> Result<()> {
 /// Splits a 256-bit (32-byte) or 512-bit (64-byte) master key into `total_shares`
 /// using Shamir's Secret Sharing over GF(2^8), requiring at least `threshold`
 /// shares to reconstruct.
-pub fn split_key(key: &[u8], threshold: u8, total_shares: u8) -> Result<Vec<Vec<u8>>> {
+///
+/// Returned fragment buffers are wrapped in `Zeroizing<Vec<u8>>`. Note that
+/// intermediate allocations made internally by the `sharks` crate remain
+/// outside Ombracrux's direct control.
+pub fn split_key(key: &[u8], threshold: u8, total_shares: u8) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     validate_key_len(key.len())?;
 
     if threshold == 0 || total_shares == 0 || threshold > total_shares {
@@ -27,19 +67,19 @@ pub fn split_key(key: &[u8], threshold: u8, total_shares: u8) -> Result<Vec<Vec<
     let sharks = Sharks(threshold);
     let dealer = sharks.dealer(key);
 
-    let shares: Vec<Vec<u8>> = dealer
+    let shares: Vec<Zeroizing<Vec<u8>>> = dealer
         .take(total_shares as usize)
-        .map(|s| Vec::from(&s))
+        .map(|s| Zeroizing::new(Vec::from(&s)))
         .collect();
 
     Ok(shares)
 }
 
-/// Reconstructs the master key of `expected_key_len` bytes from a slice of raw
-/// share byte vectors. Both the intermediate secret buffer and returned key are
-/// wrapped in `Zeroizing` so key material is wiped from RAM when dropped.
-pub fn reconstruct_key(
-    shares_bytes: &[Vec<u8>],
+/// Reconstructs the master key of `expected_key_len` bytes from a slice of
+/// Shamir share buffers. Both the intermediate secret buffer and returned key
+/// are wrapped in `Zeroizing` so Ombracrux-owned key material is wiped on drop.
+pub fn reconstruct_key<S: AsShareBytes>(
+    shares_bytes: &[S],
     threshold: u8,
     expected_key_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
@@ -59,8 +99,8 @@ pub fn reconstruct_key(
 
     let mut shares = Vec::with_capacity(shares_bytes.len());
     for b in shares_bytes {
-        let share =
-            Share::try_from(b.as_slice()).map_err(|e| anyhow!("Corrupted share data: {}", e))?;
+        let share = Share::try_from(b.as_share_bytes())
+            .map_err(|e| anyhow!("Corrupted share data: {}", e))?;
         shares.push(share);
     }
 
@@ -109,8 +149,8 @@ mod tests {
         assert_eq!(shares.len(), 5);
         assert_eq!(shares[0].len(), 65);
 
-        let subset = &[shares[0].clone(), shares[2].clone(), shares[4].clone()];
-        let recovered = reconstruct_key(subset, 3, 64).unwrap();
+        let subset = [&shares[0], &shares[2], &shares[4]];
+        let recovered = reconstruct_key(&subset, 3, 64).unwrap();
         assert_eq!(recovered.as_slice(), &master_key);
     }
 

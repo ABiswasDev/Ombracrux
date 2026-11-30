@@ -78,6 +78,150 @@ pub fn ensure_real_directory(path: &Path, label: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens or creates a directory coordination lock file without following
+/// symlinks or NTFS reparse points, verifying that the opened handle is a
+/// regular file. Never truncates or unlinks existing lock files.
+pub fn open_verified_lock_file(path: &Path) -> io::Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Symlinks are not allowed for the coordination lock file: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Coordination lock path is not a regular file: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc_o_nofollow())
+            .open(path)?
+    };
+
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)?;
+
+    let open_meta = file.metadata()?;
+    if is_symlink_or_reparse(&open_meta) || !open_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Coordination lock file resolved to a non-regular entry: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    Ok(file)
+}
+
+/// Opens an existing coordination lock file without creating it and without
+/// following symlinks or NTFS reparse points. Returns `Ok(None)` if absent.
+pub fn try_open_existing_verified_lock_file(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Symlinks are not allowed for the coordination lock file: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Coordination lock path is not a regular file: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+
+    #[cfg(unix)]
+    let open_result = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc_o_nofollow())
+            .open(path)
+    };
+
+    #[cfg(windows)]
+    let open_result = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let open_result = fs::OpenOptions::new().read(true).write(true).open(path);
+
+    let file = match open_result {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+
+    let open_meta = file.metadata()?;
+    if is_symlink_or_reparse(&open_meta) || !open_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Coordination lock file resolved to a non-regular entry: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    Ok(Some(file))
+}
+
 /// Opens a regular file without following symlinks/reparse points and verifies
 /// the opened descriptor against pre-open metadata to catch concurrent TOCTOU swaps.
 pub fn open_verified_regular_file(path: &Path) -> io::Result<File> {

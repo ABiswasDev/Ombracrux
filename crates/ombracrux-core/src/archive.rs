@@ -2,6 +2,7 @@ use crate::fs_guard::{
     is_symlink_or_reparse, open_verified_regular_file, read_verified_directory_entries,
 };
 
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,25 +10,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread;
+use zeroize::Zeroizing;
 
 const CHANNEL_CAPACITY: usize = 2;
 
-#[derive(Debug)]
 pub enum ArchiveMessage {
-    Chunk(Vec<u8>),
+    Chunk(Zeroizing<Vec<u8>>),
     End,
     Cancelled,
     Error(String),
 }
 
-/// Streams TAR bytes through bounded memory buffers.
+impl fmt::Debug for ArchiveMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Chunk(bytes) => write!(
+                f,
+                "ArchiveMessage::Chunk(<REDACTED ({} bytes)>)",
+                bytes.len()
+            ),
+            Self::End => f.write_str("ArchiveMessage::End"),
+            Self::Cancelled => f.write_str("ArchiveMessage::Cancelled"),
+            Self::Error(msg) => f.debug_tuple("ArchiveMessage::Error").field(msg).finish(),
+        }
+    }
+}
+
+/// Streams TAR bytes through bounded zeroizing memory buffers.
 ///
 /// The channel holds at most two queued chunks. This is not the
 /// application's total memory usage: the writer and consumer also
 /// have their own buffers.
 pub struct ChannelWriter {
     sender: SyncSender<ArchiveMessage>,
-    buffer: Vec<u8>,
+    buffer: Zeroizing<Vec<u8>>,
     chunk_size: usize,
     cancel: Arc<AtomicBool>,
 }
@@ -46,7 +62,7 @@ impl ChannelWriter {
 
         Self {
             sender,
-            buffer: Vec::with_capacity(chunk_size),
+            buffer: Zeroizing::new(Vec::with_capacity(chunk_size)),
             chunk_size,
             cancel,
         }
@@ -69,7 +85,10 @@ impl ChannelWriter {
             return Ok(());
         }
 
-        let chunk = std::mem::replace(&mut self.buffer, Vec::with_capacity(self.chunk_size));
+        let chunk = std::mem::replace(
+            &mut self.buffer,
+            Zeroizing::new(Vec::with_capacity(self.chunk_size)),
+        );
 
         self.sender.send(ArchiveMessage::Chunk(chunk)).map_err(|_| {
             if self.cancel.load(Ordering::Relaxed) {

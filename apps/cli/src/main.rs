@@ -15,7 +15,7 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use ombracrux_core::crypto::CHUNK_SIZE;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
 use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists};
-use ombracrux_core::hygiene::{clean_hygiene_dir, scan_hygiene_dir};
+use ombracrux_core::hygiene::{clean_hygiene_dir, scan_hygiene_dir, DirectoryHygieneLock};
 use ombracrux_core::manifest::write_recovery_files;
 use ombracrux_core::preflight::scan_preflight;
 use ombracrux_core::restore::restore_pipeline_classified_cancellable;
@@ -153,7 +153,6 @@ struct LoadedShareSet {
     share_indices: Vec<u8>,
     single_share_bytes: u64,
     total_verify_read_bytes: u64,
-    key_share_data: Vec<Vec<u8>>,
 }
 
 struct SyncWriter {
@@ -362,7 +361,6 @@ fn load_share_set(share_paths: &[PathBuf], cancel: &AtomicBool) -> Result<Loaded
     }
 
     let mut headers = Vec::with_capacity(share_paths.len());
-    let mut key_share_data = Vec::with_capacity(share_paths.len());
     let mut share_indices = Vec::with_capacity(share_paths.len());
     let mut seen_indices = HashSet::new();
 
@@ -419,7 +417,6 @@ fn load_share_set(share_paths: &[PathBuf], cancel: &AtomicBool) -> Result<Loaded
         }
 
         share_indices.push(header.share_index);
-        key_share_data.push(header.ssss_share_data.clone());
         headers.push(header);
     }
 
@@ -437,7 +434,6 @@ fn load_share_set(share_paths: &[PathBuf], cancel: &AtomicBool) -> Result<Loaded
         share_indices,
         single_share_bytes,
         total_verify_read_bytes,
-        key_share_data,
     })
 }
 
@@ -451,8 +447,11 @@ fn reconstruct_and_authenticate(loaded: &LoadedShareSet) -> Result<Zeroizing<Vec
         );
     }
 
+    let key_share_refs: Vec<&Zeroizing<Vec<u8>>> =
+        loaded.headers.iter().map(|h| &h.ssss_share_data).collect();
+
     let master_key = reconstruct_key(
-        &loaded.key_share_data,
+        &key_share_refs,
         loaded.threshold,
         loaded.cipher_suite.master_key_len(),
     )
@@ -539,6 +538,10 @@ fn cmd_split(
             }
         }
     }
+
+    // Hold the shared directory coordination lock before creating `.partial` files
+    // so Rust drops `transaction` (cleaning partials) before releasing the lock.
+    let _hygiene_lock = DirectoryHygieneLock::acquire_shared(&output_path)?;
 
     let mut transaction = ShareOutputTransaction::new();
     let mut output_files = Vec::with_capacity(total_shares as usize);
@@ -842,35 +845,61 @@ fn cmd_manifest(output_dir: &Path, name: &str, shares: &[PathBuf]) -> Result<()>
 }
 
 fn cmd_clean(dir: &Path, dry_run: bool) -> Result<()> {
-    let scan = scan_hygiene_dir(dir)?;
-
-    if scan.artifacts.is_empty() {
-        println!(
-            "Folder is clean. No orphaned Ombracrux temporary artifacts found in {}.",
-            scan.target_dir.display()
-        );
-        return Ok(());
-    }
-
-    for item in &scan.artifacts {
-        println!(
-            "  [{}] {} ({})",
-            item.kind.as_str(),
-            item.name,
-            format_bytes(item.size_bytes)
-        );
-    }
-
     if dry_run {
+        let scan = scan_hygiene_dir(dir)?;
+
+        if scan.active_operation {
+            println!(
+                "Directory in use: an active Ombracrux operation currently holds the lock on {}.",
+                scan.target_dir.display()
+            );
+        }
+
+        if scan.artifacts.is_empty() {
+            println!(
+                "Folder is clean. No orphaned Ombracrux temporary artifacts found in {}.",
+                scan.target_dir.display()
+            );
+            return Ok(());
+        }
+
+        for item in &scan.artifacts {
+            println!(
+                "  [{}] {} ({})",
+                item.kind.as_str(),
+                item.name,
+                format_bytes(item.size_bytes)
+            );
+        }
+
         println!(
-            "Dry run: found {} orphaned artifact(s) totaling {}. No files were deleted.",
+            "Dry run: found {} temporary artifact(s) totaling {}. No files were deleted.",
             scan.artifacts.len(),
             format_bytes(scan.total_bytes)
         );
         return Ok(());
     }
 
+    // Always acquire the exclusive lock and re-enumerate fresh inside `clean_hygiene_dir`
+    // rather than trusting an earlier dry-run scan.
     let cleaned = clean_hygiene_dir(dir)?;
+
+    if cleaned.active_operation {
+        println!(
+            "Skipped cleanup: directory is currently in use by an active Ombracrux operation ({} temporary artifact(s) untouched).",
+            cleaned.skipped_count
+        );
+        return Ok(());
+    }
+
+    if cleaned.removed_count == 0 && cleaned.skipped_count == 0 {
+        println!(
+            "Folder is clean. No orphaned Ombracrux temporary artifacts found in {}.",
+            dir.display()
+        );
+        return Ok(());
+    }
+
     println!(
         "Removed {} orphaned artifact(s) ({} reclaimed, {} skipped).",
         cleaned.removed_count,

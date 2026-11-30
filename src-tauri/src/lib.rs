@@ -13,7 +13,7 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use ombracrux_core::crypto::CHUNK_SIZE;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
 use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists};
-use ombracrux_core::hygiene::{clean_hygiene_dir, scan_hygiene_dir};
+use ombracrux_core::hygiene::{DirectoryHygieneLock, clean_hygiene_dir, scan_hygiene_dir};
 use ombracrux_core::manifest::write_recovery_files;
 use ombracrux_core::preflight::{PreflightReport, scan_preflight};
 use ombracrux_core::restore::restore_pipeline_classified_cancellable;
@@ -158,6 +158,7 @@ struct HygieneScanPayload {
     target_dir: String,
     artifacts: Vec<HygieneArtifact>,
     total_bytes: u64,
+    active_operation: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -165,6 +166,7 @@ struct HygieneCleanPayload {
     removed_count: usize,
     reclaimed_bytes: u64,
     skipped_count: usize,
+    active_operation: bool,
 }
 
 /// Canonicalize both directories, reject output inside the source tree,
@@ -251,6 +253,7 @@ async fn scan_hygiene(target_dir: String) -> Result<HygieneScanPayload, String> 
                 })
                 .collect(),
             total_bytes: report.total_bytes,
+            active_operation: report.active_operation,
         })
     })
     .await
@@ -265,6 +268,7 @@ async fn clean_hygiene(target_dir: String) -> Result<HygieneCleanPayload, String
             removed_count: report.removed_count,
             reclaimed_bytes: report.reclaimed_bytes,
             skipped_count: report.skipped_count,
+            active_operation: report.active_operation,
         })
     })
     .await
@@ -835,13 +839,14 @@ async fn split_action(
         }
 
         if let Ok(avail) = available_space(&output_path)
-            && report.estimated_total_output_bytes > avail {
-                return Err(format!(
-                    "Insufficient disk space on destination drive: requires ~{:.1} GB, but only {:.1} GB is available.",
-                    report.estimated_total_output_bytes as f64 / 1_073_741_824.0,
-                    avail as f64 / 1_073_741_824.0
-                ));
-            }
+            && report.estimated_total_output_bytes > avail
+        {
+            return Err(format!(
+                "Insufficient disk space on destination drive: requires ~{:.1} GB, but only {:.1} GB is available.",
+                report.estimated_total_output_bytes as f64 / 1_073_741_824.0,
+                avail as f64 / 1_073_741_824.0
+            ));
+        }
 
         let _ = app.emit(
             "status-msg",
@@ -878,6 +883,11 @@ async fn split_action(
                 }
             }
         }
+
+        // Acquire the shared directory hygiene lock BEFORE creating `.partial` files
+        // so Rust's reverse drop order cleans temporary files before releasing the lock.
+        let _hygiene_lock =
+            DirectoryHygieneLock::acquire_shared(&output_path).map_err(|error| error.to_string())?;
 
         let mut transaction = ShareOutputTransaction::new();
         let start_time = Instant::now();
@@ -995,8 +1005,7 @@ async fn verify_action(
             "Reconstructing key & authenticating share headers...",
         );
 
-        let mut key_share_data = Vec::new();
-        let mut headers: Vec<ShareHeader> = Vec::new();
+        let mut headers: Vec<ShareHeader> = Vec::with_capacity(share_paths.len());
         let mut seen_indexes = HashSet::new();
 
         let mut bundle_id = [0u8; 16];
@@ -1045,7 +1054,6 @@ async fn verify_action(
                 return Err("Share mismatch: files do not belong to the same bundle.".to_string());
             }
 
-            key_share_data.push(header.ssss_share_data.clone());
             headers.push(header);
         }
 
@@ -1057,12 +1065,11 @@ async fn verify_action(
             ));
         }
 
-        let master_key: Zeroizing<Vec<u8>> = reconstruct_key(
-            &key_share_data,
-            threshold,
-            cipher_suite.master_key_len(),
-        )
-        .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
+        let key_share_refs: Vec<&Zeroizing<Vec<u8>>> =
+            headers.iter().map(|h| &h.ssss_share_data).collect();
+        let master_key: Zeroizing<Vec<u8>> =
+            reconstruct_key(&key_share_refs, threshold, cipher_suite.master_key_len())
+                .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
 
         for header in &headers {
             header.verify_auth(&master_key).map_err(|error| {
@@ -1177,8 +1184,7 @@ async fn restore_action(
         let cancel = lease.cancel_token();
         let _ = app.emit("status-msg", "Authenticating headers & decrypting stream...");
 
-        let mut key_share_data = Vec::new();
-        let mut headers: Vec<ShareHeader> = Vec::new();
+        let mut headers: Vec<ShareHeader> = Vec::with_capacity(share_paths.len());
         let mut seen_indexes = HashSet::new();
 
         let mut bundle_id = [0u8; 16];
@@ -1220,7 +1226,6 @@ async fn restore_action(
                 return Err("Share mismatch: files do not belong to the same bundle.".to_string());
             }
 
-            key_share_data.push(header.ssss_share_data.clone());
             headers.push(header);
         }
 
@@ -1232,12 +1237,11 @@ async fn restore_action(
             ));
         }
 
-        let master_key: Zeroizing<Vec<u8>> = reconstruct_key(
-            &key_share_data,
-            threshold,
-            cipher_suite.master_key_len(),
-        )
-        .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
+        let key_share_refs: Vec<&Zeroizing<Vec<u8>>> =
+            headers.iter().map(|h| &h.ssss_share_data).collect();
+        let master_key: Zeroizing<Vec<u8>> =
+            reconstruct_key(&key_share_refs, threshold, cipher_suite.master_key_len())
+                .map_err(|error| format!("Failed to reconstruct the master key: {error}"))?;
 
         for header in &headers {
             header.verify_auth(&master_key).map_err(|error| {
@@ -1313,6 +1317,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ombracrux_core::hygiene::HYGIENE_LOCK_FILE_NAME;
     use ombracrux_core::split::split_directory;
     use std::io::Write;
     use tempfile::tempdir;
@@ -1322,6 +1327,20 @@ mod tests {
         CipherSuite::Aes256GcmSiv,
         CipherSuite::CascadedXChaChaAes256GcmSiv,
     ];
+
+    fn non_lock_entry_count(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .ok()
+                    .and_then(|e| e.file_name().to_str().map(str::to_owned))
+                    .as_deref()
+                    != Some(HYGIENE_LOCK_FILE_NAME)
+            })
+            .count()
+    }
 
     #[test]
     fn operation_control_prevents_concurrent_runs_and_releases_on_drop() {
@@ -1373,11 +1392,41 @@ mod tests {
         file.write_all(b"partial encrypted share").unwrap();
         drop(file);
 
-        assert_eq!(fs::read_dir(output).unwrap().count(), 1);
+        assert_eq!(non_lock_entry_count(output), 1);
 
         drop(transaction);
 
-        assert_eq!(fs::read_dir(output).unwrap().count(), 0);
+        assert_eq!(non_lock_entry_count(output), 0);
+    }
+
+    #[test]
+    fn active_split_transaction_protected_from_hygiene_by_shared_lock() {
+        let temp = tempdir().unwrap();
+        let output = temp.path();
+
+        let final_path = output.join("locked.part1.ombracrx");
+        let hygiene_lock = DirectoryHygieneLock::acquire_shared(output).unwrap();
+
+        let mut transaction = ShareOutputTransaction::new();
+        let mut file = transaction
+            .create_partial(output, final_path.clone())
+            .unwrap();
+        file.write_all(b"live encrypted share bytes").unwrap();
+        drop(file);
+
+        let clean_during_split = clean_hygiene_dir(output).unwrap();
+        assert!(clean_during_split.active_operation);
+        assert_eq!(clean_during_split.removed_count, 0);
+        assert_eq!(non_lock_entry_count(output), 1);
+
+        transaction.commit().unwrap();
+        drop(hygiene_lock);
+
+        assert!(final_path.exists());
+        let clean_after_split = clean_hygiene_dir(output).unwrap();
+        assert!(!clean_after_split.active_operation);
+        assert_eq!(clean_after_split.removed_count, 0);
+        assert!(final_path.exists());
     }
 
     #[test]
@@ -1400,7 +1449,7 @@ mod tests {
 
         assert_eq!(fs::read(&final_path).unwrap(), b"keep this file");
 
-        assert_eq!(fs::read_dir(output).unwrap().count(), 1);
+        assert_eq!(non_lock_entry_count(output), 1);
     }
 
     #[test]
@@ -1465,7 +1514,7 @@ mod tests {
 
         assert!(!final_one.exists());
         assert!(!final_two.exists());
-        assert_eq!(fs::read_dir(output).unwrap().count(), 0);
+        assert_eq!(non_lock_entry_count(output), 0);
     }
 
     #[test]
@@ -1496,15 +1545,14 @@ mod tests {
             .collect();
 
         let mut headers = Vec::new();
-        let mut key_shares = Vec::new();
         for path in &share_paths_buf {
             let mut f = File::open(path).unwrap();
-            let h = ShareHeader::read_from(&mut f).unwrap();
-            key_shares.push(h.ssss_share_data.clone());
-            headers.push(h);
+            headers.push(ShareHeader::read_from(&mut f).unwrap());
         }
 
-        let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+        let key_refs: Vec<&Zeroizing<Vec<u8>>> =
+            headers.iter().map(|h| &h.ssss_share_data).collect();
+        let master_key = reconstruct_key(&key_refs, 2, suite.master_key_len()).unwrap();
         let cancel = AtomicBool::new(true);
 
         let err = restore_with_failover(
@@ -1521,7 +1569,7 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err, CANCELLED_MESSAGE);
-        assert_eq!(fs::read_dir(&restore_dir).unwrap().count(), 0);
+        assert_eq!(non_lock_entry_count(&restore_dir), 0);
     }
 
     #[test]
@@ -1557,16 +1605,16 @@ mod tests {
                 .collect();
 
             let mut headers = Vec::new();
-            let mut key_shares = Vec::new();
             for path in &share_paths_buf {
                 let mut f = File::open(path).unwrap();
                 let h = ShareHeader::read_from(&mut f).unwrap();
                 assert_eq!(h.cipher_suite, suite);
-                key_shares.push(h.ssss_share_data.clone());
                 headers.push(h);
             }
 
-            let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+            let key_refs: Vec<&Zeroizing<Vec<u8>>> =
+                headers.iter().map(|h| &h.ssss_share_data).collect();
+            let master_key = reconstruct_key(&key_refs, 2, suite.master_key_len()).unwrap();
             for h in &headers {
                 h.verify_auth(&master_key).unwrap();
             }
@@ -1631,15 +1679,14 @@ mod tests {
                 .collect();
 
             let mut headers = Vec::new();
-            let mut key_shares = Vec::new();
             for path in &share_paths_buf {
                 let mut f = File::open(path).unwrap();
-                let h = ShareHeader::read_from(&mut f).unwrap();
-                key_shares.push(h.ssss_share_data.clone());
-                headers.push(h);
+                headers.push(ShareHeader::read_from(&mut f).unwrap());
             }
 
-            let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+            let key_refs: Vec<&Zeroizing<Vec<u8>>> =
+                headers.iter().map(|h| &h.ssss_share_data).collect();
+            let master_key = reconstruct_key(&key_refs, 2, suite.master_key_len()).unwrap();
             let cancel = AtomicBool::new(false);
 
             let (restored_path, used_share_index, attempt_idx) = restore_with_failover(
@@ -1661,7 +1708,7 @@ mod tests {
                 fs::read(restored_path.join("multi.txt")).unwrap(),
                 b"survived two damaged shares"
             );
-            assert_eq!(fs::read_dir(&restore_dir).unwrap().count(), 1);
+            assert_eq!(non_lock_entry_count(&restore_dir), 1);
         }
     }
 
@@ -1700,15 +1747,14 @@ mod tests {
             .collect();
 
         let mut headers = Vec::new();
-        let mut key_shares = Vec::new();
         for path in &share_paths_buf {
             let mut f = File::open(path).unwrap();
-            let h = ShareHeader::read_from(&mut f).unwrap();
-            key_shares.push(h.ssss_share_data.clone());
-            headers.push(h);
+            headers.push(ShareHeader::read_from(&mut f).unwrap());
         }
 
-        let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+        let key_refs: Vec<&Zeroizing<Vec<u8>>> =
+            headers.iter().map(|h| &h.ssss_share_data).collect();
+        let master_key = reconstruct_key(&key_refs, 2, suite.master_key_len()).unwrap();
         let cancel = AtomicBool::new(false);
 
         let err = restore_with_failover(
@@ -1725,7 +1771,7 @@ mod tests {
         .unwrap_err();
 
         assert!(err.contains("Restoration failed across all 2 selected shares"));
-        assert_eq!(fs::read_dir(&restore_dir).unwrap().count(), 0);
+        assert_eq!(non_lock_entry_count(&restore_dir), 0);
     }
 
     #[cfg(unix)]
@@ -1759,15 +1805,14 @@ mod tests {
             .collect();
 
         let mut headers = Vec::new();
-        let mut key_shares = Vec::new();
         for path in &share_paths_buf {
             let mut f = File::open(path).unwrap();
-            let h = ShareHeader::read_from(&mut f).unwrap();
-            key_shares.push(h.ssss_share_data.clone());
-            headers.push(h);
+            headers.push(ShareHeader::read_from(&mut f).unwrap());
         }
 
-        let master_key = reconstruct_key(&key_shares, 2, suite.master_key_len()).unwrap();
+        let key_refs: Vec<&Zeroizing<Vec<u8>>> =
+            headers.iter().map(|h| &h.ssss_share_data).collect();
+        let master_key = reconstruct_key(&key_refs, 2, suite.master_key_len()).unwrap();
         let cancel = AtomicBool::new(false);
 
         fs::set_permissions(&readonly_dest, fs::Permissions::from_mode(0o555)).unwrap();

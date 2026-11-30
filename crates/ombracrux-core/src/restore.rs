@@ -1,9 +1,14 @@
 use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
 use crate::format::CipherSuite;
-use crate::fs_guard::{create_private_staging_dir, path_entry_exists, remove_dir_no_symlinks};
+use crate::fs_guard::{
+    create_private_staging_dir, ensure_real_directory, path_entry_exists, remove_dir_no_symlinks,
+};
+use crate::hygiene::DirectoryHygieneLock;
+use crate::tar_policy::TarPolicyValidator;
 
 use byteorder::{BigEndian, ReadBytesExt};
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -74,8 +79,8 @@ struct DecryptReader<'a, R: Read> {
     chunk_index: u64,
     total_plaintext_len: u64,
     batch_limit: usize,
-    pending_chunks: VecDeque<Vec<u8>>,
-    buffer: Vec<u8>,
+    pending_chunks: VecDeque<Zeroizing<Vec<u8>>>,
+    buffer: Zeroizing<Vec<u8>>,
     buffer_pos: usize,
     final_seen: bool,
     stream_failed: bool,
@@ -103,7 +108,7 @@ impl<'a, R: Read> DecryptReader<'a, R> {
             total_plaintext_len: 0,
             batch_limit: parallel_batch_limit(),
             pending_chunks: VecDeque::new(),
-            buffer: Vec::new(),
+            buffer: Zeroizing::new(Vec::new()),
             buffer_pos: 0,
             final_seen: false,
             stream_failed: false,
@@ -196,7 +201,7 @@ impl<'a, R: Read> DecryptReader<'a, R> {
             let base_nonce_prefix = &self.base_nonce_prefix;
             let cancel = self.cancel;
 
-            let decrypted: io::Result<Vec<Vec<u8>>> = raw_chunks
+            let decrypted: io::Result<Vec<Zeroizing<Vec<u8>>>> = raw_chunks
                 .into_par_iter()
                 .map(|(idx, ciphertext)| {
                     if cancel.load(Ordering::Relaxed) {
@@ -296,12 +301,13 @@ impl<R: Read> Read for DecryptReader<'_, R> {
             }
 
             if let Some(next_chunk) = self.pending_chunks.pop_front() {
+                // Dropping the replaced Zeroizing buffer wipes its plaintext bytes immediately.
                 self.buffer = next_chunk;
                 self.buffer_pos = 0;
                 continue;
             }
 
-            self.buffer.clear();
+            self.buffer = Zeroizing::new(Vec::new());
             self.buffer_pos = 0;
 
             if self.final_seen {
@@ -316,7 +322,8 @@ impl<R: Read> Read for DecryptReader<'_, R> {
 }
 
 /// Restores an archive into a private staging directory with cooperative
-/// cancellation support and classifies failure causes.
+/// cancellation support, unified TAR policy enforcement, cross-process
+/// hygiene locking, and classified failure causes.
 pub fn restore_pipeline_classified_cancellable<R: Read>(
     share_file: R,
     cipher_suite: CipherSuite,
@@ -330,12 +337,14 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         return Err(RestoreError::Cancelled);
     }
 
-    if !output_root.is_dir() {
-        return Err(RestoreError::Destination(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "The restoration output location must be an existing directory",
-        )));
-    }
+    ensure_real_directory(output_root, "restoration output directory")
+        .map_err(RestoreError::Destination)?;
+
+    // Hold a shared directory coordination lock for the entire staging,
+    // extraction, cleanup, and final rename lifecycle so concurrent Hygiene
+    // runs cannot touch active staging directories.
+    let _hygiene_lock = DirectoryHygieneLock::acquire_shared(output_root)
+        .map_err(|error| RestoreError::Destination(io::Error::other(error.to_string())))?;
 
     let mut decrypt_stream = DecryptReader::new(
         share_file,
@@ -353,7 +362,24 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
     let unpack_result: io::Result<()> = (|| {
         {
             let mut archive = tar::Archive::new(&mut decrypt_stream);
-            archive.unpack(&staging_path)?;
+            archive.set_overwrite(false);
+            let mut validator = TarPolicyValidator::new();
+
+            for entry_result in archive.entries()? {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled_io_error());
+                }
+
+                let mut entry = entry_result?;
+                validator.validate_entry(&entry)?;
+
+                if !entry.unpack_in(&staging_path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Archive entry was rejected during safe extraction",
+                    ));
+                }
+            }
         }
 
         io::copy(&mut decrypt_stream, &mut io::sink())?;

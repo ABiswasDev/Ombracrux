@@ -6,6 +6,7 @@ use byteorder::{BigEndian, WriteBytesExt};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,7 +178,7 @@ impl StreamCipher {
         base_nonce_prefix: &[u8; 16],
         chunk_index: u64,
         ciphertext: &[u8],
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<Zeroizing<Vec<u8>>> {
         let tag_overhead = self.suite.tag_overhead();
         if ciphertext.len() <= tag_overhead || ciphertext.len() > CHUNK_SIZE + tag_overhead {
             return Err(io::Error::new(
@@ -347,20 +348,22 @@ impl StreamCipher {
                     is_final,
                 );
                 let inner_nonce = derive_aes_gcm_siv_nonce(base_nonce_prefix, chunk_index);
-                let inner_ct = inner_aes
-                    .encrypt(
-                        &inner_nonce,
-                        Payload {
-                            msg: plaintext,
-                            aad: &inner_aad,
-                        },
-                    )
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Cascaded inner AES-256-GCM-SIV encryption failed",
+                let inner_ct = Zeroizing::new(
+                    inner_aes
+                        .encrypt(
+                            &inner_nonce,
+                            Payload {
+                                msg: plaintext,
+                                aad: &inner_aad,
+                            },
                         )
-                    })?;
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Cascaded inner AES-256-GCM-SIV encryption failed",
+                            )
+                        })?,
+                );
 
                 let outer_aad = construct_aad(
                     self.suite,
@@ -400,7 +403,7 @@ impl StreamCipher {
         total_plaintext_len: u64,
         is_final: bool,
         ciphertext: &[u8],
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<Zeroizing<Vec<u8>>> {
         match &self.backend {
             CipherBackend::XChaCha20Poly1305(cipher) => {
                 let aad = construct_aad(
@@ -421,6 +424,7 @@ impl StreamCipher {
                             aad: &aad,
                         },
                     )
+                    .map(Zeroizing::new)
                     .map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -447,6 +451,7 @@ impl StreamCipher {
                             aad: &aad,
                         },
                     )
+                    .map(Zeroizing::new)
                     .map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -468,20 +473,22 @@ impl StreamCipher {
                     is_final,
                 );
                 let outer_nonce = derive_xchacha_nonce(base_nonce_prefix, chunk_index);
-                let inner_ct = outer_xchacha
-                    .decrypt(
-                        &outer_nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &outer_aad,
-                        },
-                    )
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Cascaded outer XChaCha20-Poly1305 authentication failed",
+                let inner_ct = Zeroizing::new(
+                    outer_xchacha
+                        .decrypt(
+                            &outer_nonce,
+                            Payload {
+                                msg: ciphertext,
+                                aad: &outer_aad,
+                            },
                         )
-                    })?;
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Cascaded outer XChaCha20-Poly1305 authentication failed",
+                            )
+                        })?,
+                );
 
                 let inner_aad = construct_aad(
                     self.suite,
@@ -501,6 +508,7 @@ impl StreamCipher {
                             aad: &inner_aad,
                         },
                     )
+                    .map(Zeroizing::new)
                     .map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -525,7 +533,7 @@ fn write_frame<W: Write>(output_shares: &mut [W], ciphertext: &[u8]) -> io::Resu
 }
 
 fn flush_encrypted_batch<W: Write>(
-    pending: &mut Vec<(u64, Vec<u8>)>,
+    pending: &mut Vec<(u64, Zeroizing<Vec<u8>>)>,
     cipher: &StreamCipher,
     bundle_id: &[u8; 16],
     base_nonce_prefix: &[u8; 16],
@@ -583,7 +591,7 @@ pub fn encrypt_pipeline_cancellable<W: Write>(
 
     let cipher = StreamCipher::new(cipher_suite, master_key)?;
     let batch_limit = parallel_batch_limit();
-    let mut pending: Vec<(u64, Vec<u8>)> = Vec::with_capacity(batch_limit);
+    let mut pending: Vec<(u64, Zeroizing<Vec<u8>>)> = Vec::with_capacity(batch_limit);
 
     let mut chunk_index: u64 = 0;
     let mut total_plaintext_len: u64 = 0;

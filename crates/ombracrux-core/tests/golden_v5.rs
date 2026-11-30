@@ -1,12 +1,13 @@
 use ombracrux_core::format::{CipherSuite, ShareHeader, FORMAT_VERSION, MAGIC_BYTES};
+use ombracrux_core::hygiene::HYGIENE_LOCK_FILE_NAME;
 use ombracrux_core::restore::restore_pipeline;
-use ombracrux_core::shares::reconstruct_key;
+use ombracrux_core::shares::{reconstruct_key, Zeroizing};
 use ombracrux_core::split::split_directory;
 use ombracrux_core::verify::verify_payload_stream;
 
 use std::fs::{self, File};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 const ALPHA_BYTES: &[u8] = b"Ombracrux v5 frozen golden fixture payload\n";
@@ -26,6 +27,20 @@ fn fixtures_root() -> PathBuf {
         .join("tests")
         .join("fixtures")
         .join("v5")
+}
+
+fn non_lock_entry_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(str::to_owned))
+                .as_deref()
+                != Some(HYGIENE_LOCK_FILE_NAME)
+        })
+        .count()
 }
 
 fn load_fixture_shares(dir_name: &str) -> Vec<Vec<u8>> {
@@ -121,13 +136,10 @@ fn golden_v5_all_suites_verify_and_restore_bit_for_bit() {
         }
 
         // Every 2-of-3 subset must reconstruct the exact same master key and authenticate all 3 headers.
-        let mut first_key: Option<Vec<u8>> = None;
+        let mut first_key: Option<Zeroizing<Vec<u8>>> = None;
         for (a, b) in [(0usize, 1usize), (0, 2), (1, 2)] {
             let key = reconstruct_key(
-                &[
-                    headers[a].ssss_share_data.clone(),
-                    headers[b].ssss_share_data.clone(),
-                ],
+                &[&headers[a].ssss_share_data, &headers[b].ssss_share_data],
                 2,
                 expected_suite.master_key_len(),
             )
@@ -140,7 +152,7 @@ fn golden_v5_all_suites_verify_and_restore_bit_for_bit() {
             if let Some(ref prev) = first_key {
                 assert_eq!(prev.as_slice(), key.as_slice());
             } else {
-                first_key = Some(key.to_vec());
+                first_key = Some(key);
             }
         }
 
@@ -201,7 +213,7 @@ fn golden_v5_tamper_truncation_and_trailing_bytes_are_rejected() {
         let offset = c0.position() as usize;
 
         let master_key = reconstruct_key(
-            &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+            &[&h0.ssss_share_data, &h1.ssss_share_data],
             2,
             expected_suite.master_key_len(),
         )
@@ -240,7 +252,7 @@ fn golden_v5_tamper_truncation_and_trailing_bytes_are_rejected() {
             temp_flip.path(),
         )
         .is_err());
-        assert_eq!(fs::read_dir(temp_flip.path()).unwrap().count(), 0);
+        assert_eq!(non_lock_entry_count(temp_flip.path()), 0);
 
         // 3. Truncated final authenticated EOF frame must fail.
         let mut truncated = raw_shares[0][offset..].to_vec();

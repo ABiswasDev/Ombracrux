@@ -1,4 +1,5 @@
 use ombracrux_core::format::{CipherSuite, ShareHeader};
+use ombracrux_core::hygiene::{DirectoryHygieneLock, HYGIENE_LOCK_FILE_NAME};
 use ombracrux_core::shares::reconstruct_key;
 use ombracrux_core::verify::verify_payload_stream;
 
@@ -13,6 +14,9 @@ fn find_only_restored_dir(root: &Path) -> PathBuf {
     let entries: Vec<PathBuf> = fs::read_dir(root)
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|path| {
+            path.file_name().and_then(|name| name.to_str()) != Some(HYGIENE_LOCK_FILE_NAME)
+        })
         .collect();
     assert_eq!(entries.len(), 1, "Expected exactly one restored directory");
     assert!(entries[0].is_dir());
@@ -85,7 +89,7 @@ fn cli_split_inspect_verify_restore_and_core_interop_all_ciphers() {
         let h3 = ShareHeader::read_from(&mut f3).unwrap();
         assert_eq!(h1.cipher_suite, expected_suite);
         let key = reconstruct_key(
-            &[h1.ssss_share_data.clone(), h3.ssss_share_data.clone()],
+            &[&h1.ssss_share_data, &h3.ssss_share_data],
             2,
             expected_suite.master_key_len(),
         )
@@ -335,5 +339,67 @@ fn cli_clean_hygiene_and_output_inside_source_guard() {
     assert!(clean.status.success());
     assert!(!orphan_partial.exists());
     assert!(!orphan_staging.exists());
+    assert!(real_share.exists());
+}
+
+#[test]
+fn cli_clean_respects_cross_process_active_operation_lock() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path().join("active_workspace");
+    fs::create_dir_all(&dir).unwrap();
+
+    let real_share = dir.join("Done.part1.ombracrx");
+    let active_partial = dir.join(".ombracrux-inflight.partial");
+    let active_staging = dir.join(".ombracrx-restore-inflight.tmp");
+    fs::write(&real_share, b"completed").unwrap();
+    fs::write(&active_partial, b"active write").unwrap();
+    fs::create_dir(&active_staging).unwrap();
+    fs::write(active_staging.join("live.bin"), b"live restore").unwrap();
+
+    // Parent process holds a shared lock simulating an active GUI/CLI split or restore.
+    let active_lock = DirectoryHygieneLock::acquire_shared(&dir).unwrap();
+
+    // Separate OS child process dry-run must report directory in use.
+    let dry_busy = Command::new(CLI_BIN)
+        .args(["clean", "--dir", dir.to_str().unwrap(), "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry_busy.status.success());
+    assert!(
+        String::from_utf8_lossy(&dry_busy.stdout).contains("Directory in use"),
+        "Expected busy notice in dry-run output: {}",
+        String::from_utf8_lossy(&dry_busy.stdout)
+    );
+
+    // Separate OS child process clean must skip deletion completely while lock is held.
+    let clean_busy = Command::new(CLI_BIN)
+        .args(["clean", "--dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(clean_busy.status.success());
+    assert!(
+        String::from_utf8_lossy(&clean_busy.stdout).contains("Skipped cleanup"),
+        "Expected skipped notice while active lock is held: {}",
+        String::from_utf8_lossy(&clean_busy.stdout)
+    );
+    assert!(active_partial.exists());
+    assert!(active_staging.exists());
+    assert!(real_share.exists());
+
+    // Once the active operation releases its lock, child process clean removes abandoned files.
+    drop(active_lock);
+
+    let clean_after = Command::new(CLI_BIN)
+        .args(["clean", "--dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(clean_after.status.success());
+    assert!(
+        String::from_utf8_lossy(&clean_after.stdout).contains("Removed 2 orphaned artifact(s)"),
+        "Expected cleanup after lock release: {}",
+        String::from_utf8_lossy(&clean_after.stdout)
+    );
+    assert!(!active_partial.exists());
+    assert!(!active_staging.exists());
     assert!(real_share.exists());
 }

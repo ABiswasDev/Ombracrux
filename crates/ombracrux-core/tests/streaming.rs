@@ -1,8 +1,9 @@
 use ombracrux_core::archive::stream_directory_to_memory;
 use ombracrux_core::crypto::encrypt_pipeline;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
+use ombracrux_core::hygiene::HYGIENE_LOCK_FILE_NAME;
 use ombracrux_core::restore::restore_pipeline;
-use ombracrux_core::shares::reconstruct_key;
+use ombracrux_core::shares::{reconstruct_key, Zeroizing};
 use ombracrux_core::split::split_directory;
 
 use std::fs;
@@ -28,11 +29,21 @@ fn create_sample_directory(root: &Path) -> PathBuf {
     source
 }
 
+fn non_lock_entries(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name().and_then(|name| name.to_str()) != Some(HYGIENE_LOCK_FILE_NAME)
+        })
+        .collect()
+}
+
 struct TestVault {
     shares: Vec<Vec<u8>>,
     headers: Vec<ShareHeader>,
     header_lengths: Vec<usize>,
-    master_key: Vec<u8>,
+    master_key: Zeroizing<Vec<u8>>,
 }
 
 fn create_test_vault(source: &Path, suite: CipherSuite) -> TestVault {
@@ -63,9 +74,9 @@ fn create_test_vault(source: &Path, suite: CipherSuite) -> TestVault {
         headers.push(header);
     }
 
-    let share_fragments: Vec<Vec<u8>> = headers
+    let share_fragments: Vec<&Zeroizing<Vec<u8>>> = headers
         .iter()
-        .map(|header| header.ssss_share_data.clone())
+        .map(|header| &header.ssss_share_data)
         .collect();
 
     let master_key = reconstruct_key(
@@ -83,7 +94,7 @@ fn create_test_vault(source: &Path, suite: CipherSuite) -> TestVault {
         shares,
         headers,
         header_lengths,
-        master_key: master_key.to_vec(),
+        master_key,
     }
 }
 
@@ -106,10 +117,7 @@ fn restore_share(
 }
 
 fn only_restored_directory(root: &Path) -> PathBuf {
-    let entries: Vec<PathBuf> = fs::read_dir(root)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
+    let entries = non_lock_entries(root);
 
     assert_eq!(entries.len(), 1, "Expected exactly one published directory");
     assert!(entries[0].is_dir());
@@ -160,7 +168,7 @@ fn modified_share_header_is_rejected() {
         let source = create_sample_directory(temp.path());
         let vault = create_test_vault(&source, suite);
 
-        let mut modified = vault.headers[0].clone();
+        let mut modified = ShareHeader::read_from(Cursor::new(vault.shares[0].as_slice())).unwrap();
         modified.share_index = 3;
 
         assert!(modified.verify_auth(&vault.master_key).is_err());
@@ -187,10 +195,9 @@ fn corrupted_ciphertext_is_rejected_and_staging_is_cleaned() {
 
         assert!(restore_share(&vault, 0, corrupted, &output_root).is_err());
 
-        assert_eq!(
-            fs::read_dir(&output_root).unwrap().count(),
-            0,
-            "Failed restoration must not publish a recovered directory"
+        assert!(
+            non_lock_entries(&output_root).is_empty(),
+            "Failed restoration must not publish a recovered directory or leave staging"
         );
     }
 }
@@ -216,10 +223,9 @@ fn missing_final_record_is_rejected() {
 
         assert!(restore_share(&vault, 0, truncated, &output_root).is_err());
 
-        assert_eq!(
-            fs::read_dir(&output_root).unwrap().count(),
-            0,
-            "Truncated streams must not publish a recovered directory"
+        assert!(
+            non_lock_entries(&output_root).is_empty(),
+            "Truncated streams must not publish a recovered directory or leave staging"
         );
     }
 }
@@ -243,7 +249,7 @@ fn incomplete_final_authentication_tag_is_rejected() {
 
         assert!(restore_share(&vault, 0, truncated, &output_root).is_err());
 
-        assert_eq!(fs::read_dir(&output_root).unwrap().count(), 0);
+        assert!(non_lock_entries(&output_root).is_empty());
     }
 }
 
@@ -290,6 +296,6 @@ fn extra_bytes_after_final_record_are_rejected() {
 
         assert!(restore_share(&vault, 0, payload, &output_root).is_err());
 
-        assert_eq!(fs::read_dir(&output_root).unwrap().count(), 0);
+        assert!(non_lock_entries(&output_root).is_empty());
     }
 }

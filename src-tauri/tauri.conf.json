@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "Ombracrux 0.3.0",
+        "title": "Ombracrux 0.4.0",
         "width": 1020,
         "height": 740,
         "minWidth": 880,

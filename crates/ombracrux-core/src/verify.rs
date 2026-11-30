@@ -1,12 +1,13 @@
 use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
 use crate::format::CipherSuite;
+use crate::tar_policy::{TarPolicyValidator, ValidatedEntryKind};
 use byteorder::{BigEndian, ReadBytesExt};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::io::{self, Read};
-use std::path::Component;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tar::Archive;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
@@ -28,8 +29,8 @@ struct AuthenticatedVerifyReader<'a, R: Read> {
     chunk_index: u64,
     total_plaintext_len: u64,
     batch_limit: usize,
-    pending_chunks: VecDeque<Vec<u8>>,
-    buffer: Vec<u8>,
+    pending_chunks: VecDeque<Zeroizing<Vec<u8>>>,
+    buffer: Zeroizing<Vec<u8>>,
     cursor: usize,
     seen_final: bool,
     cancel: &'a AtomicBool,
@@ -55,7 +56,7 @@ impl<'a, R: Read> AuthenticatedVerifyReader<'a, R> {
             total_plaintext_len: 0,
             batch_limit: parallel_batch_limit(),
             pending_chunks: VecDeque::new(),
-            buffer: Vec::new(),
+            buffer: Zeroizing::new(Vec::new()),
             cursor: 0,
             seen_final: false,
             cancel,
@@ -131,7 +132,7 @@ impl<'a, R: Read> AuthenticatedVerifyReader<'a, R> {
             let base_nonce_prefix = &self.base_nonce_prefix;
             let cancel = self.cancel;
 
-            let decrypted: io::Result<Vec<Vec<u8>>> = raw_chunks
+            let decrypted: io::Result<Vec<Zeroizing<Vec<u8>>>> = raw_chunks
                 .into_par_iter()
                 .map(|(idx, ciphertext)| {
                     if cancel.load(Ordering::Relaxed) {
@@ -211,12 +212,13 @@ impl<R: Read> Read for AuthenticatedVerifyReader<'_, R> {
             }
 
             if let Some(next_chunk) = self.pending_chunks.pop_front() {
+                // Dropping the replaced Zeroizing buffer wipes its plaintext bytes immediately.
                 self.buffer = next_chunk;
                 self.cursor = 0;
                 continue;
             }
 
-            self.buffer.clear();
+            self.buffer = Zeroizing::new(Vec::new());
             self.cursor = 0;
 
             if self.seen_final {
@@ -228,29 +230,6 @@ impl<R: Read> Read for AuthenticatedVerifyReader<'_, R> {
             }
         }
     }
-}
-
-fn validate_tar_entry_path(path: &std::path::Path) -> io::Result<()> {
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Archive contains an empty entry path",
-        ));
-    }
-
-    for component in path.components() {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Unsafe archive entry path detected: {}", path.display()),
-                ));
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Streams and authenticates an encrypted share payload completely in memory
@@ -279,6 +258,7 @@ pub fn verify_payload_stream_cancellable<R: Read>(
     let mut files_verified = 0u64;
     let mut dirs_verified = 0u64;
     let mut plaintext_bytes_verified = 0u64;
+    let mut validator = TarPolicyValidator::new();
 
     {
         let mut archive = Archive::new(&mut auth_reader);
@@ -290,20 +270,13 @@ pub fn verify_payload_stream_cancellable<R: Read>(
             }
 
             let mut entry = entry_result?;
-            let path = entry.path()?.into_owned();
-            validate_tar_entry_path(&path)?;
-
-            let entry_type = entry.header().entry_type();
-            if entry_type.is_dir() {
-                dirs_verified = dirs_verified.saturating_add(1);
-            } else if entry_type.is_file() {
-                files_verified = files_verified.saturating_add(1);
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Unsupported TAR entry type in archive: {}", path.display()),
-                )
-                .into());
+            match validator.validate_entry(&entry)? {
+                ValidatedEntryKind::Directory => {
+                    dirs_verified = dirs_verified.saturating_add(1);
+                }
+                ValidatedEntryKind::File => {
+                    files_verified = files_verified.saturating_add(1);
+                }
             }
 
             let copied = io::copy(&mut entry, &mut io::sink())?;
@@ -395,7 +368,7 @@ mod tests {
             assert_eq!(h1.cipher_suite, suite);
 
             let key = reconstruct_key(
-                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                &[&h0.ssss_share_data, &h1.ssss_share_data],
                 2,
                 suite.master_key_len(),
             )
@@ -432,12 +405,7 @@ mod tests {
         let mut c1 = Cursor::new(&buffers[1]);
         let h0 = ShareHeader::read_from(&mut c0).unwrap();
         let h1 = ShareHeader::read_from(&mut c1).unwrap();
-        let key = reconstruct_key(
-            &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
-            2,
-            32,
-        )
-        .unwrap();
+        let key = reconstruct_key(&[&h0.ssss_share_data, &h1.ssss_share_data], 2, 32).unwrap();
 
         let cancel = AtomicBool::new(true);
         let err = verify_payload_stream_cancellable(
@@ -472,7 +440,7 @@ mod tests {
             let h1 = ShareHeader::read_from(&mut c1).unwrap();
 
             let key = reconstruct_key(
-                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                &[&h0.ssss_share_data, &h1.ssss_share_data],
                 2,
                 suite.master_key_len(),
             )
@@ -507,7 +475,7 @@ mod tests {
             let h1 = ShareHeader::read_from(&mut c1).unwrap();
 
             let key = reconstruct_key(
-                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                &[&h0.ssss_share_data, &h1.ssss_share_data],
                 2,
                 suite.master_key_len(),
             )
@@ -546,7 +514,7 @@ mod tests {
             let h1 = ShareHeader::read_from(&mut c1).unwrap();
 
             let key = reconstruct_key(
-                &[h0.ssss_share_data.clone(), h1.ssss_share_data.clone()],
+                &[&h0.ssss_share_data, &h1.ssss_share_data],
                 2,
                 suite.master_key_len(),
             )
@@ -628,7 +596,8 @@ mod tests {
         traversal_tar.extend_from_slice(&[0u8; 1024]);
 
         let (tx1, rx1) = sync_channel(2);
-        tx1.send(ArchiveMessage::Chunk(traversal_tar)).unwrap();
+        tx1.send(ArchiveMessage::Chunk(Zeroizing::new(traversal_tar)))
+            .unwrap();
         tx1.send(ArchiveMessage::End).unwrap();
         drop(tx1);
 
@@ -665,7 +634,8 @@ mod tests {
         symlink_tar.extend_from_slice(&[0u8; 1024]);
 
         let (tx2, rx2) = sync_channel(2);
-        tx2.send(ArchiveMessage::Chunk(symlink_tar)).unwrap();
+        tx2.send(ArchiveMessage::Chunk(Zeroizing::new(symlink_tar)))
+            .unwrap();
         tx2.send(ArchiveMessage::End).unwrap();
         drop(tx2);
 
