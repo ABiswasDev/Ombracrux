@@ -457,7 +457,7 @@ pub fn create_private_staging_dir(output_root: &Path) -> io::Result<(PathBuf, Pa
         if path_entry_exists(&final_path)? {
             continue;
         }
-
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
 
         #[cfg(unix)]
