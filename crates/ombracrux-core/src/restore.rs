@@ -18,6 +18,14 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Outcome of a published restoration, separating publication success from
+/// post-publish parent directory durability confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub path: PathBuf,
+    pub durability_warning: Option<String>,
+}
+
 /// Distinguishes recoverable share/payload corruption from unrecoverable
 /// destination filesystem errors or explicit user cancellation so multi-share
 /// failover only retries when another share could succeed.
@@ -333,7 +341,7 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
     base_nonce_prefix: [u8; 16],
     output_root: &Path,
     cancel: &AtomicBool,
-) -> Result<PathBuf, RestoreError> {
+) -> Result<RestoreOutcome, RestoreError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(RestoreError::Cancelled);
     }
@@ -444,12 +452,19 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         return Err(RestoreError::Destination(error));
     }
 
-    // Persist the published rename entry in the parent directory on Unix.
-    if let Err(error) = sync_directory(output_root) {
-        return Err(RestoreError::Destination(error));
-    }
+    // Publication already succeeded; if parent directory fsync fails, return
+    // the published path alongside a durability warning rather than failing.
+    let durability_warning = sync_directory(output_root).err().map(|error| {
+        format!(
+            "Restored files were published to {}, but parent directory durability sync failed ({error}).",
+            final_path.display()
+        )
+    });
 
-    Ok(final_path)
+    Ok(RestoreOutcome {
+        path: final_path,
+        durability_warning,
+    })
 }
 
 /// Restores an archive into a private staging directory and classifies
@@ -462,7 +477,7 @@ pub fn restore_pipeline_classified<R: Read>(
     bundle_id: [u8; 16],
     base_nonce_prefix: [u8; 16],
     output_root: &Path,
-) -> Result<PathBuf, RestoreError> {
+) -> Result<RestoreOutcome, RestoreError> {
     let never_cancel = AtomicBool::new(false);
     restore_pipeline_classified_cancellable(
         share_file,
@@ -492,6 +507,7 @@ pub fn restore_pipeline<R: Read>(
         base_nonce_prefix,
         output_root,
     )
+    .map(|outcome| outcome.path)
     .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
 }
 
@@ -554,7 +570,8 @@ mod tests {
             h1.base_nonce_prefix,
             &dest_durable,
         )
-        .unwrap();
+        .unwrap()
+        .path;
         let durable_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();

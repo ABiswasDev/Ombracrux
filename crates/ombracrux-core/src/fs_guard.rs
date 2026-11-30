@@ -5,6 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const FILE_SYNC_BATCH_SIZE: usize = 256;
+
 #[cfg(unix)]
 const fn libc_o_nofollow() -> i32 {
     #[cfg(target_os = "linux")]
@@ -201,9 +203,28 @@ fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Recursively syncs all regular files (in parallel so filesystems like ext4/jbd2
-/// can group-commit barriers) and all directories bottom-up inside `root` without
-/// ever following symlinks or reparse points.
+fn flush_file_sync_batch(batch: &mut Vec<PathBuf>, cancel: &AtomicBool) -> io::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+
+    let result = batch.par_iter().try_for_each(|path| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        sync_regular_file_no_symlinks(path)
+    });
+
+    batch.clear();
+    result
+}
+
+/// Recursively syncs all regular files in bounded parallel batches (so filesystems
+/// like ext4/jbd2 can group-commit barriers without buffering all file paths in RAM)
+/// and syncs all directories bottom-up inside `root` without following symlinks.
 pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
@@ -216,7 +237,7 @@ pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()>
 
     let mut dirs_to_walk = vec![root.to_path_buf()];
     let mut dirs_to_sync = Vec::new();
-    let mut files_to_sync = Vec::new();
+    let mut files_batch = Vec::with_capacity(FILE_SYNC_BATCH_SIZE);
 
     while let Some(current_dir) = dirs_to_walk.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -253,20 +274,15 @@ pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()>
             if meta.is_dir() {
                 dirs_to_walk.push(path);
             } else if meta.file_type().is_file() {
-                files_to_sync.push(path);
+                files_batch.push(path);
+                if files_batch.len() >= FILE_SYNC_BATCH_SIZE {
+                    flush_file_sync_batch(&mut files_batch, cancel)?;
+                }
             }
         }
     }
 
-    files_to_sync.par_iter().try_for_each(|path| {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation cancelled by user",
-            ));
-        }
-        sync_regular_file_no_symlinks(path)
-    })?;
+    flush_file_sync_batch(&mut files_batch, cancel)?;
 
     // Sync child directories before parent directories so directory entries
     // reach disk bottom-up prior to the final rename.

@@ -16,7 +16,7 @@ use ombracrux_core::crypto::CHUNK_SIZE;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
 use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists, sync_directory};
 use ombracrux_core::hygiene::{clean_hygiene_dir, scan_hygiene_dir, DirectoryHygieneLock};
-use ombracrux_core::manifest::write_recovery_files;
+use ombracrux_core::manifest::{write_recovery_files, write_recovery_files_locked};
 use ombracrux_core::preflight::scan_preflight;
 use ombracrux_core::restore::restore_pipeline_classified_cancellable;
 use ombracrux_core::shares::{reconstruct_key, Zeroizing};
@@ -244,7 +244,10 @@ impl ShareOutputTransaction {
         errors
     }
 
-    fn commit(&mut self) -> Result<()> {
+    /// Publishes all shares atomically without overwriting existing outputs.
+    /// Returns `Ok(Some(warning))` if publication succeeded but post-publish
+    /// parent directory `fsync` could not be confirmed.
+    fn commit(&mut self) -> Result<Option<String>> {
         for final_path in &self.final_paths {
             if path_entry_exists(final_path)
                 .with_context(|| format!("Cannot inspect destination {}", final_path.display()))?
@@ -292,23 +295,30 @@ impl ShareOutputTransaction {
             }
         }
 
-        // Persist published directory entries to durable storage on Unix.
+        // All shares are published; mark committed before directory fsync so
+        // `Drop` can never roll back already-published shares.
+        self.committed = true;
+
         let mut synced_parents = HashSet::new();
+        let mut sync_warnings = Vec::new();
         for published in &self.published_paths {
             if let Some(parent) = published.parent() {
                 if synced_parents.insert(parent.to_path_buf()) {
-                    sync_directory(parent).with_context(|| {
-                        format!(
-                            "Failed syncing output directory metadata {}",
-                            parent.display()
-                        )
-                    })?;
+                    if let Err(error) = sync_directory(parent) {
+                        sync_warnings.push(format!("{}: {error}", parent.display()));
+                    }
                 }
             }
         }
 
-        self.committed = true;
-        Ok(())
+        if sync_warnings.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(format!(
+                "Shares were published, but output directory durability sync failed ({}).",
+                sync_warnings.join("; ")
+            )))
+        }
     }
 }
 
@@ -556,7 +566,7 @@ fn cmd_split(
 
     // Hold the shared directory coordination lock before creating `.partial` files
     // so Rust drops `transaction` (cleaning partials) before releasing the lock.
-    let _hygiene_lock = DirectoryHygieneLock::acquire_shared(&output_path)?;
+    let hygiene_lock = DirectoryHygieneLock::acquire_shared(&output_path)?;
 
     let mut transaction = ShareOutputTransaction::new();
     let mut output_files = Vec::with_capacity(total_shares as usize);
@@ -589,7 +599,7 @@ fn cmd_split(
         bail!("{CANCELLED_MESSAGE}");
     }
 
-    transaction.commit()?;
+    let commit_warning = transaction.commit()?;
 
     println!(
         "Created {} shares [{}] in {} (~{} per share)",
@@ -599,10 +609,18 @@ fn cmd_split(
         format_bytes(report.estimated_share_bytes)
     );
 
+    if let Some(warning) = commit_warning {
+        eprintln!("Warning: {warning}");
+    }
+
     if export_manifest {
-        let generated = write_recovery_files(&output_path, name, &final_paths)?;
+        let generated =
+            write_recovery_files_locked(&output_path, name, &final_paths, &hygiene_lock)?;
         println!("Manifest:      {}", generated.manifest_path.display());
         println!("Recovery Card: {}", generated.html_card_path.display());
+        if let Some(warning) = generated.durability_warning {
+            eprintln!("Warning: {warning}");
+        }
     }
 
     Ok(())
@@ -811,20 +829,23 @@ fn cmd_restore(shares: &[PathBuf], output_dir: &Path, cancel: &AtomicBool) -> Re
             output_dir,
             cancel,
         ) {
-            Ok(restored_path) => {
+            Ok(outcome) => {
                 if attempt_idx > 0 {
                     println!(
                         "Restored via Share #{} after failover [{}]: {}",
                         header.share_index,
                         loaded.cipher_suite.display_name(),
-                        restored_path.display()
+                        outcome.path.display()
                     );
                 } else {
                     println!(
                         "Restored [{}]: {}",
                         loaded.cipher_suite.display_name(),
-                        restored_path.display()
+                        outcome.path.display()
                     );
+                }
+                if let Some(warning) = outcome.durability_warning {
+                    eprintln!("Warning: {warning}");
                 }
                 return Ok(());
             }
@@ -856,6 +877,9 @@ fn cmd_manifest(output_dir: &Path, name: &str, shares: &[PathBuf]) -> Result<()>
     let generated = write_recovery_files(output_dir, name, shares)?;
     println!("Manifest:      {}", generated.manifest_path.display());
     println!("Recovery Card: {}", generated.html_card_path.display());
+    if let Some(warning) = generated.durability_warning {
+        eprintln!("Warning: {warning}");
+    }
     Ok(())
 }
 

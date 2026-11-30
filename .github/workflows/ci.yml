@@ -41,7 +41,7 @@ jobs:
           fallback: none
 
       - name: Audit Rust Dependencies (RustSec)
-        run: cargo audit
+        run: cargo audit --deny unsound
 
   rust-security-suite:
     name: Workspace Security & Interop Suite (${{ matrix.os }})

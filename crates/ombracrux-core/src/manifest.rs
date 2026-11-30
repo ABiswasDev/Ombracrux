@@ -1,5 +1,6 @@
 use crate::format::{CipherSuite, ShareHeader};
 use crate::fs_guard::{ensure_real_directory, path_entry_exists, sync_directory};
+use crate::hygiene::DirectoryHygieneLock;
 use anyhow::{anyhow, Result};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -34,6 +35,7 @@ pub struct RecoveryManifest {
 pub struct GeneratedRecoveryFiles {
     pub manifest_path: PathBuf,
     pub html_card_path: PathBuf,
+    pub durability_warning: Option<String>,
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -416,11 +418,28 @@ fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Res
 }
 
 /// Writes `<vault_name>.manifest.json` and `<vault_name>.recovery-card.html` into `output_dir`
-/// via synced temporary files and directory metadata syncing, refusing to overwrite existing files.
+/// while holding a shared `DirectoryHygieneLock` so concurrent Hygiene runs cannot remove active
+/// `.ombracrux-meta-*.partial` staging files.
 pub fn write_recovery_files(
     output_dir: &Path,
     vault_name: &str,
     share_paths: &[PathBuf],
+) -> Result<GeneratedRecoveryFiles> {
+    ensure_real_directory(output_dir, "manifest output directory")?;
+    let hygiene_lock = DirectoryHygieneLock::acquire_shared(output_dir)?;
+    write_recovery_files_locked(output_dir, vault_name, share_paths, &hygiene_lock)
+}
+
+/// Writes `<vault_name>.manifest.json` and `<vault_name>.recovery-card.html` into `output_dir`
+/// when the caller already holds a shared `DirectoryHygieneLock` on `output_dir`.
+///
+/// Refuses to overwrite existing files and separates post-publish directory
+/// durability warnings from publication failure.
+pub fn write_recovery_files_locked(
+    output_dir: &Path,
+    vault_name: &str,
+    share_paths: &[PathBuf],
+    _hygiene_lock: &DirectoryHygieneLock,
 ) -> Result<GeneratedRecoveryFiles> {
     ensure_real_directory(output_dir, "manifest output directory")?;
 
@@ -467,22 +486,26 @@ pub fn write_recovery_files(
         ));
     }
 
-    sync_directory(output_dir).map_err(|error| {
-        anyhow!(
-            "Failed syncing directory metadata for recovery files in {}: {error}",
+    // Both recovery files are already published; surface any parent directory
+    // sync failure as a warning rather than treating publication as failed.
+    let durability_warning = sync_directory(output_dir).err().map(|error| {
+        format!(
+            "Recovery manifest and card were published in {}, but directory durability sync failed ({error}).",
             output_dir.display()
         )
-    })?;
+    });
 
     Ok(GeneratedRecoveryFiles {
         manifest_path,
         html_card_path,
+        durability_warning,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hygiene::{clean_hygiene_dir, scan_hygiene_dir};
     use crate::split::split_directory;
     use tempfile::tempdir;
 
@@ -517,6 +540,7 @@ mod tests {
             let generated = write_recovery_files(&out, &vault_name, &share_paths).unwrap();
             assert!(generated.manifest_path.exists());
             assert!(generated.html_card_path.exists());
+            assert!(generated.durability_warning.is_none());
 
             // No temporary `.partial` staging files may remain after publication.
             for entry in fs::read_dir(&out).unwrap() {
@@ -603,5 +627,54 @@ mod tests {
         assert!(write_recovery_files(&out, "NoOverwrite", &share_paths).is_err());
         assert_eq!(fs::read(&existing_html).unwrap(), b"existing card");
         assert!(!out.join("NoOverwrite.manifest.json").exists());
+    }
+
+    #[test]
+    fn manifest_staging_is_protected_by_shared_hygiene_lock_and_cleaned_when_orphaned() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        let out = temp.path().join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(src.join("data.txt"), b"payload").unwrap();
+
+        let share_paths: Vec<PathBuf> = (1..=2)
+            .map(|i| out.join(format!("LockedManifest.part{i}.ombracrx")))
+            .collect();
+        let files: Vec<File> = share_paths
+            .iter()
+            .map(|p| File::create(p).unwrap())
+            .collect();
+        split_directory(&src, files, 2, 2, CipherSuite::XChaCha20Poly1305).unwrap();
+
+        let lock = DirectoryHygieneLock::acquire_shared(&out).unwrap();
+        let staged_tmp = create_staged_temp_file(&out, b"in-flight manifest").unwrap();
+        assert!(staged_tmp.exists());
+
+        // Hygiene scan sees the staged temp file and active lock; clean skips it.
+        let scan = scan_hygiene_dir(&out).unwrap();
+        assert!(scan.active_operation);
+        assert_eq!(scan.artifacts.len(), 1);
+
+        let clean_while_locked = clean_hygiene_dir(&out).unwrap();
+        assert!(clean_while_locked.active_operation);
+        assert_eq!(clean_while_locked.removed_count, 0);
+        assert!(staged_tmp.exists());
+
+        // `write_recovery_files_locked` publishes cleanly under the same shared lock.
+        let generated =
+            write_recovery_files_locked(&out, "LockedManifest", &share_paths, &lock).unwrap();
+        assert!(generated.manifest_path.exists());
+        assert!(generated.html_card_path.exists());
+
+        drop(lock);
+
+        // Once unlocked, Hygiene cleans the simulated orphaned manifest partial.
+        let clean_after_unlock = clean_hygiene_dir(&out).unwrap();
+        assert!(!clean_after_unlock.active_operation);
+        assert_eq!(clean_after_unlock.removed_count, 1);
+        assert!(!staged_tmp.exists());
+        assert!(generated.manifest_path.exists());
+        assert!(generated.html_card_path.exists());
     }
 }

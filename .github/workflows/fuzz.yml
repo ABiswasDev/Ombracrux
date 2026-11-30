@@ -1,0 +1,71 @@
+name: Scheduled Parser Fuzzing
+
+on:
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      seconds_per_target:
+        description: 'Seconds to run each libFuzzer target'
+        required: false
+        default: '60'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  fuzz-parsers:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_share_header
+          - fuzz_payload_stream
+          - fuzz_tar_policy
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Seed Corpus from Frozen v5 Fixtures
+        if: matrix.target == 'fuzz_share_header'
+        shell: bash
+        run: |
+          mkdir -p fuzz/corpus/fuzz_share_header
+          cp crates/ombracrux-core/tests/fixtures/v5/*/*.ombracrx fuzz/corpus/fuzz_share_header/
+
+      - name: Run libFuzzer Target (${{ matrix.target }})
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
+        run: |
+          if [[ ! "$FUZZ_SECONDS" =~ ^[0-9]+$ ]]; then
+            echo "Error: seconds_per_target must be a positive integer."
+            exit 1
+          fi
+          cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="$FUZZ_SECONDS"
+
+      - name: Upload Crash Artifacts on Failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/*
+          if-no-files-found: ignore
