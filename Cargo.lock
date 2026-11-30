@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "ombracrux"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fs2",
  "ombracrux-core",
@@ -2691,7 +2691,7 @@ dependencies = [
 
 [[package]]
 name = "ombracrux-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "ombracrux-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm-siv",
  "anyhow",
