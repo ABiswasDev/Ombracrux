@@ -1,0 +1,39 @@
+[package]
+name = "ombracrux-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tar = "0.4.46"
+
+[dependencies.ombracrux-core]
+path = "../crates/ombracrux-core"
+
+[[bin]]
+name = "fuzz_share_header"
+path = "fuzz_targets/fuzz_share_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_payload_stream"
+path = "fuzz_targets/fuzz_payload_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tar_policy"
+path = "fuzz_targets/fuzz_tar_policy.rs"
+test = false
+doc = false
+bench = false

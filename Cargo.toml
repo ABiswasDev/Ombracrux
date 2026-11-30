@@ -4,6 +4,7 @@ members = [
     "apps/cli",
     "src-tauri",
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 [profile.dev.package.ombracrux-core]
