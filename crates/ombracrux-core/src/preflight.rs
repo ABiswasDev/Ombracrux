@@ -1,6 +1,8 @@
 use crate::crypto::CHUNK_SIZE;
 use crate::format::CipherSuite;
+use crate::hygiene::HYGIENE_LOCK_FILE_NAME;
 use anyhow::{anyhow, Result};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
@@ -92,6 +94,15 @@ fn scan_directory_recursive(
                 "Symlinks are not currently supported in source directories: {}",
                 entry_path.display()
             ));
+        }
+
+        // Skip only the internal root-level Hygiene coordination lock file.
+        // Nested user files with the same name are preserved.
+        if current_dir == root_dir
+            && file_type.is_file()
+            && entry.file_name() == OsStr::new(HYGIENE_LOCK_FILE_NAME)
+        {
+            continue;
         }
 
         let rel_path = entry_path
@@ -287,6 +298,50 @@ mod tests {
                 report.estimated_share_bytes * 3
             );
         }
+    }
+
+    #[test]
+    fn preflight_excludes_root_hygiene_lock_but_keeps_nested_file_with_same_name() {
+        let temp = tempdir().unwrap();
+        let nested = temp.path().join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        // Root-level internal lock file must be excluded.
+        fs::write(temp.path().join(HYGIENE_LOCK_FILE_NAME), vec![b'L'; 64]).unwrap();
+        // Normal user file at root must be included.
+        fs::write(temp.path().join("real.txt"), vec![b'A'; 120]).unwrap();
+        // Nested file sharing the lock filename must NOT be excluded.
+        fs::write(nested.join(HYGIENE_LOCK_FILE_NAME), vec![b'B'; 80]).unwrap();
+
+        let report = scan_preflight(temp.path(), 2, CipherSuite::XChaCha20Poly1305).unwrap();
+        assert_eq!(report.files_scanned, 2);
+        assert_eq!(report.dirs_scanned, 1);
+        assert_eq!(report.source_bytes, 200);
+
+        let mut buffers: Vec<Vec<u8>> = (0..2).map(|_| Vec::new()).collect();
+        let writers: Vec<&mut Vec<u8>> = buffers.iter_mut().collect();
+        split_directory(temp.path(), writers, 2, 2, CipherSuite::XChaCha20Poly1305).unwrap();
+
+        for buf in &buffers {
+            assert_eq!(report.estimated_share_bytes, buf.len() as u64);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_still_rejects_symlink_named_like_hygiene_lock() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("outside.txt");
+        fs::write(&target, b"outside").unwrap();
+        symlink(&target, temp.path().join(HYGIENE_LOCK_FILE_NAME)).unwrap();
+
+        let err = scan_preflight(temp.path(), 2, CipherSuite::XChaCha20Poly1305).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Symlinks are not currently supported"));
     }
 
     #[test]

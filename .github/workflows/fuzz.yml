@@ -44,23 +44,32 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
-      - name: Seed Corpus from Frozen v5 Fixtures
-        if: matrix.target == 'fuzz_share_header'
+      - name: Seed Corpus for All Fuzz Targets
         shell: bash
         run: |
-          mkdir -p fuzz/corpus/fuzz_share_header
-          cp crates/ombracrux-core/tests/fixtures/v5/*/*.ombracrx fuzz/corpus/fuzz_share_header/
+          cargo +nightly test -p ombracrux-core --test golden_v5 generate_fuzz_seed_corpora -- --ignored --nocapture
 
       - name: Run libFuzzer Target (${{ matrix.target }})
         shell: bash
         env:
           FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
         run: |
-          if [[ ! "$FUZZ_SECONDS" =~ ^[0-9]+$ ]]; then
-            echo "Error: seconds_per_target must be a positive integer."
+          set -euo pipefail
+          if [[ ! "$FUZZ_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: seconds_per_target must be a positive integer (>= 1)."
             exit 1
           fi
-          cargo +nightly fuzz run "${{ matrix.target }}" -- -max_total_time="$FUZZ_SECONDS"
+          CORPUS_DIR="$(pwd)/fuzz/corpus/${{ matrix.target }}"
+          DICT_PATH="$(pwd)/fuzz/dictionaries/${{ matrix.target }}.dict"
+          test -f "$DICT_PATH"
+          if [ -z "$(ls -A "$CORPUS_DIR" 2>/dev/null)" ]; then
+            echo "Error: Seed corpus directory is empty: $CORPUS_DIR"
+            exit 1
+          fi
+          cargo +nightly fuzz run "${{ matrix.target }}" \
+            -- \
+            -dict="$DICT_PATH" \
+            -max_total_time="$FUZZ_SECONDS"
 
       - name: Upload Crash Artifacts on Failure
         if: failure()

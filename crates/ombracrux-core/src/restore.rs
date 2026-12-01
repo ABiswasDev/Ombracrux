@@ -1,8 +1,8 @@
 use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
 use crate::format::CipherSuite;
 use crate::fs_guard::{
-    create_private_staging_dir, ensure_real_directory, path_entry_exists, remove_dir_no_symlinks,
-    sync_directory, sync_tree_no_symlinks,
+    create_private_staging_dir, ensure_real_directory, publish_noclobber, remove_dir_no_symlinks,
+    sync_directory, sync_tree_no_symlinks, DurabilityReport,
 };
 use crate::hygiene::DirectoryHygieneLock;
 use crate::tar_policy::TarPolicyValidator;
@@ -13,16 +13,16 @@ use zeroize::Zeroizing;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Outcome of a published restoration, separating publication success from
-/// post-publish parent directory durability confirmation.
+/// post-publish durability confirmation and reporting exact sync outcomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreOutcome {
     pub path: PathBuf,
+    pub durability: DurabilityReport,
     pub durability_warning: Option<String>,
 }
 
@@ -332,7 +332,8 @@ impl<R: Read> Read for DecryptReader<'_, R> {
 
 /// Restores an archive into a private staging directory with cooperative
 /// cancellation support, unified TAR policy enforcement, cross-process
-/// hygiene locking, durable staged syncing, and classified failure causes.
+/// hygiene locking, durable staged syncing, atomic no-clobber publication,
+/// and classified failure causes.
 pub fn restore_pipeline_classified_cancellable<R: Read>(
     share_file: R,
     cipher_suite: CipherSuite,
@@ -428,41 +429,39 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         return Err(RestoreError::Cancelled);
     }
 
-    // Flush restored file contents and staged directories before atomic rename
+    // Flush restored file contents and staged directories before publication
     // so sudden power loss cannot expose zero-length or missing files.
-    if let Err(error) = sync_tree_no_symlinks(&staging_path, cancel) {
-        let _ = remove_dir_no_symlinks(&staging_path);
-        if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
-            return Err(RestoreError::Cancelled);
+    let mut durability = match sync_tree_no_symlinks(&staging_path, cancel) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = remove_dir_no_symlinks(&staging_path);
+            if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+                return Err(RestoreError::Cancelled);
+            }
+            return Err(RestoreError::Destination(error));
         }
-        return Err(RestoreError::Destination(error));
-    }
+    };
 
-    if path_entry_exists(&final_path).unwrap_or(true) {
-        let _ = remove_dir_no_symlinks(&staging_path);
-
-        return Err(RestoreError::Destination(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "Restoration destination already exists",
-        )));
-    }
-
-    if let Err(error) = fs::rename(&staging_path, &final_path) {
+    if let Err(error) = publish_noclobber(&staging_path, &final_path) {
         let _ = remove_dir_no_symlinks(&staging_path);
         return Err(RestoreError::Destination(error));
     }
 
-    // Publication already succeeded; if parent directory fsync fails, return
-    // the published path alongside a durability warning rather than failing.
-    let durability_warning = sync_directory(output_root).err().map(|error| {
-        format!(
-            "Restored files were published to {}, but parent directory durability sync failed ({error}).",
-            final_path.display()
-        )
-    });
+    // Publication already succeeded; record parent directory durability outcome
+    // without falsely reporting publication failure.
+    match sync_directory(output_root) {
+        Ok(status) => durability.record_dir(status),
+        Err(error) => durability.record_error(format!("{}: {error}", output_root.display())),
+    }
+
+    let durability_warning = durability.format_notice(&format!(
+        "Restored files were published to {}",
+        final_path.display()
+    ));
 
     Ok(RestoreOutcome {
         path: final_path,
+        durability,
         durability_warning,
     })
 }
@@ -517,9 +516,64 @@ mod tests {
     use crate::format::ShareHeader;
     use crate::shares::reconstruct_key;
     use crate::split::split_directory;
+    use std::fs;
     use std::io::Cursor;
     use std::time::Instant;
     use tempfile::tempdir;
+
+    #[test]
+    fn restore_reports_accurate_durability_status() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("nested").join("hello.txt"), b"durability check").unwrap();
+
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        split_directory(
+            &src,
+            vec![&mut s1, &mut s2],
+            2,
+            2,
+            CipherSuite::XChaCha20Poly1305,
+        )
+        .unwrap();
+
+        let mut c1 = Cursor::new(s1.as_slice());
+        let mut c2 = Cursor::new(s2.as_slice());
+        let h1 = ShareHeader::read_from(&mut c1).unwrap();
+        let h2 = ShareHeader::read_from(&mut c2).unwrap();
+        let offset = c1.position() as usize;
+        let master_key =
+            reconstruct_key(&[&h1.ssss_share_data, &h2.ssss_share_data], 2, 32).unwrap();
+
+        let outcome = restore_pipeline_classified(
+            Cursor::new(&s1[offset..]),
+            h1.cipher_suite,
+            &master_key,
+            h1.bundle_id,
+            h1.base_nonce_prefix,
+            &dest,
+        )
+        .unwrap();
+
+        assert!(!outcome.durability.has_errors());
+        assert_eq!(outcome.durability.files_synced, 1);
+
+        if outcome.durability.is_fully_synced() {
+            assert!(outcome.durability_warning.is_none());
+        } else {
+            assert!(outcome.durability_warning.is_some());
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(outcome.durability.dirs_unsupported > 0);
+            assert!(outcome.durability_warning.is_some());
+        }
+    }
 
     #[test]
     #[ignore = "Run explicitly to benchmark durability fsync overhead on local storage"]

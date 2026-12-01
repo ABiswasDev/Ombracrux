@@ -1,5 +1,8 @@
 use crate::format::{CipherSuite, ShareHeader};
-use crate::fs_guard::{ensure_real_directory, path_entry_exists, sync_directory};
+use crate::fs_guard::{
+    ensure_real_directory, path_entry_exists, publish_noclobber, sync_directory, DurabilityReport,
+    SyncStatus,
+};
 use crate::hygiene::DirectoryHygieneLock;
 use anyhow::{anyhow, Result};
 use rand::RngCore;
@@ -35,6 +38,7 @@ pub struct RecoveryManifest {
 pub struct GeneratedRecoveryFiles {
     pub manifest_path: PathBuf,
     pub html_card_path: PathBuf,
+    pub durability: DurabilityReport,
     pub durability_warning: Option<String>,
 }
 
@@ -400,18 +404,9 @@ fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Res
                     | io::ErrorKind::InvalidInput
             ) =>
         {
-            // Filesystems such as FAT32/exFAT do not support hard links; fall
-            // back to a verified rename after rechecking the destination.
-            if path_entry_exists(final_path)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "Refusing to overwrite existing recovery file: {}",
-                        final_path.display()
-                    ),
-                ));
-            }
-            fs::rename(temp_path, final_path)
+            // Filesystems without hard-link support use atomic no-clobber
+            // publication where available (falling back only on FAT/exFAT/FUSE).
+            publish_noclobber(temp_path, final_path).map(|_| ())
         }
         Err(error) => Err(error),
     }
@@ -434,7 +429,7 @@ pub fn write_recovery_files(
 /// when the caller already holds a shared `DirectoryHygieneLock` on `output_dir`.
 ///
 /// Refuses to overwrite existing files and separates post-publish directory
-/// durability warnings from publication failure.
+/// durability reporting from publication failure.
 pub fn write_recovery_files_locked(
     output_dir: &Path,
     vault_name: &str,
@@ -486,18 +481,26 @@ pub fn write_recovery_files_locked(
         ));
     }
 
-    // Both recovery files are already published; surface any parent directory
-    // sync failure as a warning rather than treating publication as failed.
-    let durability_warning = sync_directory(output_dir).err().map(|error| {
-        format!(
-            "Recovery manifest and card were published in {}, but directory durability sync failed ({error}).",
-            output_dir.display()
-        )
-    });
+    let mut durability = DurabilityReport::default();
+    durability.record_file(SyncStatus::Synced);
+    durability.record_file(SyncStatus::Synced);
+
+    // Both recovery files are already published; record parent directory sync
+    // outcome without treating publication as failed.
+    match sync_directory(output_dir) {
+        Ok(status) => durability.record_dir(status),
+        Err(error) => durability.record_error(format!("{}: {error}", output_dir.display())),
+    }
+
+    let durability_warning = durability.format_notice(&format!(
+        "Recovery manifest and card were published in {}",
+        output_dir.display()
+    ));
 
     Ok(GeneratedRecoveryFiles {
         manifest_path,
         html_card_path,
+        durability,
         durability_warning,
     })
 }
@@ -540,7 +543,20 @@ mod tests {
             let generated = write_recovery_files(&out, &vault_name, &share_paths).unwrap();
             assert!(generated.manifest_path.exists());
             assert!(generated.html_card_path.exists());
-            assert!(generated.durability_warning.is_none());
+            assert!(!generated.durability.has_errors());
+            assert_eq!(generated.durability.files_synced, 2);
+
+            if generated.durability.is_fully_synced() {
+                assert!(generated.durability_warning.is_none());
+            } else {
+                assert!(generated.durability_warning.is_some());
+            }
+
+            #[cfg(windows)]
+            {
+                assert!(generated.durability.dirs_unsupported > 0);
+                assert!(generated.durability_warning.is_some());
+            }
 
             // No temporary `.partial` staging files may remain after publication.
             for entry in fs::read_dir(&out).unwrap() {

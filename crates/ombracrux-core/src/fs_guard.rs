@@ -30,6 +30,295 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+/// Outcome of an individual file or directory durability flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStatus {
+    Synced,
+    Unsupported,
+    Skipped,
+}
+
+/// Aggregated durability outcome across file flushes and directory metadata syncs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DurabilityReport {
+    pub files_synced: usize,
+    pub files_unsupported: usize,
+    pub files_skipped: usize,
+    pub dirs_synced: usize,
+    pub dirs_unsupported: usize,
+    pub dirs_skipped: usize,
+    pub errors: Vec<String>,
+}
+
+impl DurabilityReport {
+    pub fn record_file(&mut self, status: SyncStatus) {
+        match status {
+            SyncStatus::Synced => self.files_synced += 1,
+            SyncStatus::Unsupported => self.files_unsupported += 1,
+            SyncStatus::Skipped => self.files_skipped += 1,
+        }
+    }
+
+    pub fn record_dir(&mut self, status: SyncStatus) {
+        match status {
+            SyncStatus::Synced => self.dirs_synced += 1,
+            SyncStatus::Unsupported => self.dirs_unsupported += 1,
+            SyncStatus::Skipped => self.dirs_skipped += 1,
+        }
+    }
+
+    pub fn record_error(&mut self, error: String) {
+        self.errors.push(error);
+    }
+
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    pub fn is_fully_synced(&self) -> bool {
+        self.errors.is_empty()
+            && self.files_unsupported == 0
+            && self.files_skipped == 0
+            && self.dirs_unsupported == 0
+            && self.dirs_skipped == 0
+    }
+
+    /// Formats a human-readable durability notice whenever any sync failed,
+    /// was skipped, or was unsupported by the platform/filesystem. Returns
+    /// `None` only when every attempted file and directory sync succeeded.
+    pub fn format_notice(&self, published_summary: &str) -> Option<String> {
+        if self.is_fully_synced() {
+            return None;
+        }
+
+        let mut details = Vec::new();
+        if !self.errors.is_empty() {
+            details.push(format!("sync error(s): {}", self.errors.join("; ")));
+        }
+        if self.files_skipped > 0 {
+            details.push(format!(
+                "{} read-only file sync(s) skipped by platform rules",
+                self.files_skipped
+            ));
+        }
+        if self.files_unsupported > 0 {
+            details.push(format!(
+                "{} file sync(s) unsupported by filesystem",
+                self.files_unsupported
+            ));
+        }
+        if self.dirs_unsupported > 0 {
+            details.push(format!(
+                "{} directory metadata sync(s) unsupported by platform/filesystem",
+                self.dirs_unsupported
+            ));
+        }
+        if self.dirs_skipped > 0 {
+            details.push(format!(
+                "{} directory metadata sync(s) skipped",
+                self.dirs_skipped
+            ));
+        }
+
+        if self.has_errors() {
+            Some(format!(
+                "{published_summary}, but durability sync failed ({}).",
+                details.join("; ")
+            ))
+        } else {
+            Some(format!(
+                "{published_summary}; full power-loss durability could not be confirmed ({}).",
+                details.join("; ")
+            ))
+        }
+    }
+}
+
+/// Indicates whether no-clobber publication used a kernel-atomic primitive or
+/// fell back to a rechecked rename on a filesystem lacking atomic no-replace flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishMethod {
+    AtomicNoClobber,
+    CheckedRenameFallback,
+}
+
+/// Stable handle-backed file identity used to detect concurrent replacement
+/// of a source file between open and post-read verification.
+#[derive(Debug)]
+pub struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    handle: Option<same_file::Handle>,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(not(any(unix, windows)))]
+    file_size: u64,
+}
+
+/// Captures a stable identity snapshot from an already-opened regular file handle.
+///
+/// On Unix, records `(dev, ino)`. On Windows, captures a `same_file::Handle`
+/// (`GetFileInformationByHandle` volume serial + 64-bit file index) when supported
+/// by the underlying filesystem alongside timestamp/size metadata as a fallback.
+pub fn capture_file_identity(file: &File) -> io::Result<FileIdentity> {
+    let meta = file.metadata()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let handle = file.try_clone().and_then(same_file::Handle::from_file).ok();
+        Ok(FileIdentity {
+            handle,
+            creation_time: meta.creation_time(),
+            last_write_time: meta.last_write_time(),
+            file_size: meta.file_size(),
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(FileIdentity {
+            file_size: meta.len(),
+        })
+    }
+}
+
+/// Verifies that `path` still refers to the same underlying regular file captured
+/// in `expected`, rejecting symlinks/reparse points and atomic replacements.
+pub fn verify_path_matches_file_identity(path: &Path, expected: &FileIdentity) -> io::Result<()> {
+    let post_path_meta = fs::symlink_metadata(path).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Source file disappeared or could not be re-verified after archiving ({error}): {}",
+                path.display()
+            ),
+        )
+    })?;
+
+    if is_symlink_or_reparse(&post_path_meta) || !post_path_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Detected concurrent file replacement during archiving: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if post_path_meta.dev() != expected.dev || post_path_meta.ino() != expected.ino {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Detected concurrent file replacement during archiving: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        if post_path_meta.creation_time() != expected.creation_time
+            || post_path_meta.last_write_time() != expected.last_write_time
+            || post_path_meta.file_size() != expected.file_size
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Detected concurrent file replacement during archiving: {}",
+                    path.display()
+                ),
+            ));
+        }
+
+        if let Some(ref pre_handle) = expected.handle {
+            let reopened = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Source file could not be re-verified after archiving ({error}): {}",
+                            path.display()
+                        ),
+                    )
+                })?;
+
+            let reopen_meta = reopened.metadata()?;
+            if is_symlink_or_reparse(&reopen_meta) || !reopen_meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Detected concurrent file replacement during archiving: {}",
+                        path.display()
+                    ),
+                ));
+            }
+
+            if let Ok(post_handle) = same_file::Handle::from_file(reopened) {
+                if &post_handle != pre_handle {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Detected concurrent file replacement during archiving: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        if post_path_meta.len() != expected.file_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Detected concurrent file replacement during archiving: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Returns true if `meta` represents a symbolic link or (on Windows) any NTFS
 /// reparse point such as a directory junction or mount point.
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -53,6 +342,105 @@ pub fn path_entry_exists(path: &Path) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(windows))]
+fn checked_rename_fallback(src: &Path, dst: &Path) -> io::Result<PublishMethod> {
+    if path_entry_exists(dst)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Refusing to overwrite existing destination: {}",
+                dst.display()
+            ),
+        ));
+    }
+
+    fs::rename(src, dst)?;
+    Ok(PublishMethod::CheckedRenameFallback)
+}
+
+#[cfg(windows)]
+fn to_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Path contains an interior NUL byte",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Publishes `src` (file or directory) to `dst` without overwriting an existing
+/// destination. Uses kernel-atomic no-replace primitives where supported
+/// (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` via
+/// `RenameFlags::NOREPLACE` on macOS, `MoveFileExW(..., 0)` on Windows) and falls
+/// back to a rechecked rename only when the filesystem reports the atomic flag is
+/// unsupported (e.g., FAT32/exFAT/FUSE).
+pub fn publish_noclobber(src: &Path, dst: &Path) -> io::Result<PublishMethod> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+
+        match renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(PublishMethod::AtomicNoClobber),
+            Err(err) if err == Errno::EXIST => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Refusing to overwrite existing destination: {}",
+                    dst.display()
+                ),
+            )),
+            Err(err)
+                if err == Errno::NOSYS
+                    || err == Errno::INVAL
+                    || err == Errno::NOTSUP
+                    || err == Errno::OPNOTSUPP =>
+            {
+                checked_rename_fallback(src, dst)
+            }
+            Err(err) => Err(io::Error::from(err)),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let src_wide = to_wide_null(src)?;
+        let dst_wide = to_wide_null(dst)?;
+        // SAFETY: `src_wide` and `dst_wide` are valid NUL-terminated UTF-16
+        // buffers that remain live for the duration of the synchronous Win32 call.
+        // Passing `dwFlags = 0` (omitting `MOVEFILE_REPLACE_EXISTING`) atomically
+        // refuses to overwrite an existing destination file or directory.
+        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(PublishMethod::AtomicNoClobber);
+        }
+
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists
+            || matches!(err.raw_os_error(), Some(80) | Some(183))
+            || (err.kind() == io::ErrorKind::PermissionDenied
+                && path_entry_exists(dst).unwrap_or(false))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Refusing to overwrite existing destination: {}",
+                    dst.display()
+                ),
+            ));
+        }
+        Err(err)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        checked_rename_fallback(src, dst)
     }
 }
 
@@ -85,11 +473,10 @@ pub fn ensure_real_directory(path: &Path, label: &str) -> io::Result<()> {
 /// Flushes directory metadata to durable storage on Unix so newly created or
 /// renamed entries survive sudden power loss.
 ///
-/// On filesystems that do not support `fsync` on directory descriptors (returning
-/// `InvalidInput` or `Unsupported`), this degrades gracefully to `Ok(())`.
-/// On Windows, directory handles cannot be flushed without privileged write access,
-/// so this validates the directory and returns `Ok(())`.
-pub fn sync_directory(dir: &Path) -> io::Result<()> {
+/// Explicitly returns `SyncStatus::Synced` when `fsync` succeeds and
+/// `SyncStatus::Unsupported` when the platform (e.g., Windows) or underlying
+/// filesystem does not support directory metadata flushing.
+pub fn sync_directory(dir: &Path) -> io::Result<SyncStatus> {
     ensure_real_directory(dir, "directory")?;
 
     #[cfg(unix)]
@@ -112,14 +499,14 @@ pub fn sync_directory(dir: &Path) -> io::Result<()> {
         }
 
         match dir_handle.sync_all() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(SyncStatus::Synced),
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
                 ) =>
             {
-                Ok(())
+                Ok(SyncStatus::Unsupported)
             }
             Err(error) => Err(error),
         }
@@ -127,11 +514,11 @@ pub fn sync_directory(dir: &Path) -> io::Result<()> {
 
     #[cfg(not(unix))]
     {
-        Ok(())
+        Ok(SyncStatus::Unsupported)
     }
 }
 
-fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
+fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<SyncStatus> {
     let sym_meta = fs::symlink_metadata(path)?;
     if is_symlink_or_reparse(&sym_meta) || !sym_meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -160,7 +547,18 @@ fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
                 ),
             ));
         }
-        file.sync_all()
+        match file.sync_all() {
+            Ok(()) => Ok(SyncStatus::Synced),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(SyncStatus::Unsupported)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(windows)]
@@ -182,7 +580,18 @@ fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
                         ),
                     ));
                 }
-                file.sync_all()
+                match file.sync_all() {
+                    Ok(()) => Ok(SyncStatus::Synced),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                        ) =>
+                    {
+                        Ok(SyncStatus::Unsupported)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error)
                 if error.kind() == io::ErrorKind::PermissionDenied
@@ -190,7 +599,7 @@ fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
             {
                 // FlushFileBuffers requires write access on Windows; read-only
                 // extracted files cannot be reopened for write without altering ACLs.
-                Ok(())
+                Ok(SyncStatus::Skipped)
             }
             Err(error) => Err(error),
         }
@@ -199,33 +608,47 @@ fn sync_regular_file_no_symlinks(path: &Path) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         let file = File::open(path)?;
-        file.sync_all()
+        file.sync_all()?;
+        Ok(SyncStatus::Synced)
     }
 }
 
-fn flush_file_sync_batch(batch: &mut Vec<PathBuf>, cancel: &AtomicBool) -> io::Result<()> {
+fn flush_file_sync_batch(
+    batch: &mut Vec<PathBuf>,
+    cancel: &AtomicBool,
+    report: &mut DurabilityReport,
+) -> io::Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
 
-    let result = batch.par_iter().try_for_each(|path| {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation cancelled by user",
-            ));
-        }
-        sync_regular_file_no_symlinks(path)
-    });
+    let statuses: io::Result<Vec<SyncStatus>> = batch
+        .par_iter()
+        .map(|path| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Operation cancelled by user",
+                ));
+            }
+            sync_regular_file_no_symlinks(path)
+        })
+        .collect();
 
     batch.clear();
-    result
+    for status in statuses? {
+        report.record_file(status);
+    }
+    Ok(())
 }
 
 /// Recursively syncs all regular files in bounded parallel batches (so filesystems
 /// like ext4/jbd2 can group-commit barriers without buffering all file paths in RAM)
 /// and syncs all directories bottom-up inside `root` without following symlinks.
-pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()> {
+///
+/// Returns an explicit `DurabilityReport` distinguishing synced, skipped, and
+/// platform-unsupported operations.
+pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<DurabilityReport> {
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -235,6 +658,7 @@ pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()>
 
     ensure_real_directory(root, "staging directory")?;
 
+    let mut report = DurabilityReport::default();
     let mut dirs_to_walk = vec![root.to_path_buf()];
     let mut dirs_to_sync = Vec::new();
     let mut files_batch = Vec::with_capacity(FILE_SYNC_BATCH_SIZE);
@@ -276,13 +700,13 @@ pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()>
             } else if meta.file_type().is_file() {
                 files_batch.push(path);
                 if files_batch.len() >= FILE_SYNC_BATCH_SIZE {
-                    flush_file_sync_batch(&mut files_batch, cancel)?;
+                    flush_file_sync_batch(&mut files_batch, cancel, &mut report)?;
                 }
             }
         }
     }
 
-    flush_file_sync_batch(&mut files_batch, cancel)?;
+    flush_file_sync_batch(&mut files_batch, cancel, &mut report)?;
 
     // Sync child directories before parent directories so directory entries
     // reach disk bottom-up prior to the final rename.
@@ -293,10 +717,11 @@ pub fn sync_tree_no_symlinks(root: &Path, cancel: &AtomicBool) -> io::Result<()>
                 "Operation cancelled by user",
             ));
         }
-        sync_directory(&dir)?;
+        let status = sync_directory(&dir)?;
+        report.record_dir(status);
     }
 
-    Ok(())
+    Ok(report)
 }
 
 /// Opens or creates a directory coordination lock file without following
@@ -705,10 +1130,11 @@ pub fn create_private_staging_dir(output_root: &Path) -> io::Result<(PathBuf, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
     use tempfile::tempdir;
 
     #[test]
-    fn sync_tree_and_directory_succeed_on_nested_files() {
+    fn sync_tree_and_directory_report_accurate_status_on_nested_files() {
         let temp = tempdir().unwrap();
         let nested = temp.path().join("a").join("b");
         fs::create_dir_all(&nested).unwrap();
@@ -716,8 +1142,138 @@ mod tests {
         fs::write(nested.join("leaf.bin"), b"leaf").unwrap();
 
         let cancel = AtomicBool::new(false);
-        sync_tree_no_symlinks(temp.path(), &cancel).unwrap();
-        sync_directory(temp.path()).unwrap();
+        let report = sync_tree_no_symlinks(temp.path(), &cancel).unwrap();
+        assert_eq!(report.files_synced, 2);
+        assert!(!report.has_errors());
+
+        let dir_status = sync_directory(temp.path()).unwrap();
+        #[cfg(windows)]
+        {
+            assert_eq!(dir_status, SyncStatus::Unsupported);
+            assert!(report.dirs_unsupported >= 3);
+            assert!(!report.is_fully_synced());
+            assert!(report.format_notice("Published").is_some());
+        }
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                dir_status,
+                SyncStatus::Synced | SyncStatus::Unsupported
+            ));
+            assert_eq!(report.dirs_synced + report.dirs_unsupported, 3);
+        }
+    }
+
+    #[test]
+    fn durability_report_distinguishes_synced_unsupported_skipped_and_errors() {
+        let mut synced = DurabilityReport::default();
+        synced.record_file(SyncStatus::Synced);
+        synced.record_dir(SyncStatus::Synced);
+        assert!(synced.is_fully_synced());
+        assert!(!synced.has_errors());
+        assert!(synced.format_notice("Published").is_none());
+
+        let mut unsupported = DurabilityReport::default();
+        unsupported.record_file(SyncStatus::Synced);
+        unsupported.record_dir(SyncStatus::Unsupported);
+        assert!(!unsupported.is_fully_synced());
+        assert!(!unsupported.has_errors());
+        let notice = unsupported.format_notice("Published").unwrap();
+        assert!(notice.contains("unsupported"));
+
+        let mut skipped = DurabilityReport::default();
+        skipped.record_file(SyncStatus::Skipped);
+        assert!(!skipped.is_fully_synced());
+        assert!(!skipped.has_errors());
+        assert!(skipped
+            .format_notice("Published")
+            .unwrap()
+            .contains("skipped"));
+
+        let mut errored = DurabilityReport::default();
+        errored.record_error("disk I/O failed".to_string());
+        assert!(errored.has_errors());
+        assert!(errored
+            .format_notice("Published")
+            .unwrap()
+            .contains("failed"));
+    }
+
+    #[test]
+    fn publish_noclobber_moves_entries_and_refuses_existing_file_or_empty_dir() {
+        let temp = tempdir().unwrap();
+
+        // 1. Publishing a file into a fresh destination succeeds.
+        let src_file = temp.path().join("src.partial");
+        let dst_file = temp.path().join("final.txt");
+        fs::write(&src_file, b"new file").unwrap();
+        publish_noclobber(&src_file, &dst_file).unwrap();
+        assert!(!src_file.exists());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"new file");
+
+        // 2. Publishing over an existing file must fail with AlreadyExists.
+        let src_file_2 = temp.path().join("src2.partial");
+        fs::write(&src_file_2, b"overwrite attempt").unwrap();
+        let err = publish_noclobber(&src_file_2, &dst_file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(src_file_2.exists());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"new file");
+
+        // 3. Publishing a directory into a fresh destination succeeds.
+        let src_dir = temp.path().join(".staging.tmp");
+        let dst_dir = temp.path().join("restored_ok");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("inside.txt"), b"ok").unwrap();
+        publish_noclobber(&src_dir, &dst_dir).unwrap();
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(dst_dir.join("inside.txt")).unwrap(), b"ok");
+
+        // 4. Publishing a directory onto an existing EMPTY directory must fail
+        //    with AlreadyExists (unlike plain Unix `rename()`).
+        let src_dir_2 = temp.path().join(".staging2.tmp");
+        let existing_empty_dir = temp.path().join("existing_empty");
+        fs::create_dir(&src_dir_2).unwrap();
+        fs::write(src_dir_2.join("inside.txt"), b"should not replace").unwrap();
+        fs::create_dir(&existing_empty_dir).unwrap();
+
+        let dir_err = publish_noclobber(&src_dir_2, &existing_empty_dir).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(src_dir_2.exists());
+        assert!(!existing_empty_dir.join("inside.txt").exists());
+    }
+
+    #[test]
+    fn file_identity_distinguishes_two_files_with_identical_size_and_timestamps() {
+        let temp = tempdir().unwrap();
+        let file_a_path = temp.path().join("a.bin");
+        let file_b_path = temp.path().join("b.bin");
+
+        fs::write(&file_a_path, b"identical bytes").unwrap();
+        fs::write(&file_b_path, b"identical bytes").unwrap();
+
+        let shared_time = SystemTime::now();
+        File::options()
+            .write(true)
+            .open(&file_a_path)
+            .unwrap()
+            .set_modified(shared_time)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&file_b_path)
+            .unwrap()
+            .set_modified(shared_time)
+            .unwrap();
+
+        let open_a = open_verified_regular_file(&file_a_path).unwrap();
+        let id_a = capture_file_identity(&open_a).unwrap();
+
+        verify_path_matches_file_identity(&file_a_path, &id_a).unwrap();
+        let err = verify_path_matches_file_identity(&file_b_path, &id_a).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err
+            .to_string()
+            .contains("Detected concurrent file replacement during archiving"));
     }
 
     #[test]

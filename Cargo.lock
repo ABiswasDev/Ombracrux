@@ -2716,6 +2716,8 @@ dependencies = [
  "hmac",
  "rand 0.8.8",
  "rayon",
+ "rustix",
+ "same-file",
  "sha2",
  "tar",
  "tempfile",

@@ -1,0 +1,8 @@
+"OMBRACRX"
+"\x00\x05"
+"\x00\x04"
+"\x00\x21"
+"\x00\x41"
+"xchacha20-poly1305"
+"aes-256-gcm-siv"
+"cascaded-xchacha20-aes256-gcm-siv"

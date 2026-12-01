@@ -12,11 +12,13 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 use ombracrux_core::crypto::CHUNK_SIZE;
 use ombracrux_core::format::{CipherSuite, ShareHeader};
-use ombracrux_core::fs_guard::{ensure_real_directory, path_entry_exists, sync_directory};
+use ombracrux_core::fs_guard::{
+    DurabilityReport, ensure_real_directory, path_entry_exists, sync_directory,
+};
 use ombracrux_core::hygiene::{DirectoryHygieneLock, clean_hygiene_dir, scan_hygiene_dir};
 use ombracrux_core::manifest::write_recovery_files_locked;
 use ombracrux_core::preflight::{PreflightReport, scan_preflight};
-use ombracrux_core::restore::restore_pipeline_classified_cancellable;
+use ombracrux_core::restore::{RestoreOutcome, restore_pipeline_classified_cancellable};
 use ombracrux_core::shares::{Zeroizing, reconstruct_key};
 use ombracrux_core::split::split_directory_cancellable;
 use ombracrux_core::verify::verify_payload_stream_cancellable;
@@ -483,10 +485,14 @@ impl ShareOutputTransaction {
         errors
     }
 
-    /// Publishes all shares atomically without overwriting existing outputs.
-    /// Returns `Ok(Some(warning))` if publication succeeded but post-publish
-    /// parent directory `fsync` could not be confirmed.
-    fn commit(&mut self) -> Result<Option<String>, String> {
+    /// Publishes each share atomically without overwriting existing outputs.
+    /// If a handled commit failure occurs, previously published shares are
+    /// rolled back where possible. Multi-share publication is not a single
+    /// atomic filesystem transaction.
+    ///
+    /// Returns a `DurabilityReport` describing post-publish parent directory
+    /// synchronization outcomes without treating publication as failed.
+    fn commit(&mut self) -> Result<DurabilityReport, String> {
         for final_path in &self.final_paths {
             if path_entry_exists(final_path).map_err(|error| {
                 format!(
@@ -541,25 +547,22 @@ impl ShareOutputTransaction {
         // `Drop` can never roll back already-published shares.
         self.committed = true;
 
+        let mut durability = DurabilityReport::default();
         let mut synced_parents = HashSet::new();
-        let mut sync_warnings = Vec::new();
         for published in &self.published_paths {
             if let Some(parent) = published.parent()
                 && synced_parents.insert(parent.to_path_buf())
-                && let Err(error) = sync_directory(parent)
             {
-                sync_warnings.push(format!("{}: {error}", parent.display()));
+                match sync_directory(parent) {
+                    Ok(status) => durability.record_dir(status),
+                    Err(error) => {
+                        durability.record_error(format!("{}: {error}", parent.display()));
+                    }
+                }
             }
         }
 
-        if sync_warnings.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(format!(
-                "Shares were published, but output directory durability sync failed ({}).",
-                sync_warnings.join("; ")
-            )))
-        }
+        Ok(durability)
     }
 }
 
@@ -702,7 +705,7 @@ fn restore_with_failover(
     base_nonce_prefix: [u8; 16],
     target_dest: &Path,
     cancel: &AtomicBool,
-) -> Result<(PathBuf, u8, usize, Option<String>), String> {
+) -> Result<(RestoreOutcome, u8, usize), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(CANCELLED_MESSAGE.to_string());
     }
@@ -799,12 +802,7 @@ fn restore_with_failover(
             cancel,
         ) {
             Ok(outcome) => {
-                return Ok((
-                    outcome.path,
-                    header.share_index,
-                    attempt_idx,
-                    outcome.durability_warning,
-                ));
+                return Ok((outcome, header.share_index, attempt_idx));
             }
             Err(error) => {
                 if error.is_cancelled() {
@@ -958,7 +956,7 @@ async fn split_action(
         }
 
         let _ = app.emit("status-msg", "Committing finalized shares...");
-        let commit_warning = transaction.commit()?;
+        let commit_durability = transaction.commit()?;
 
         let mut completion_note = format!(
             "Created {} encrypted shares [{}] in {}",
@@ -968,8 +966,16 @@ async fn split_action(
         );
 
         let mut warnings = Vec::new();
-        if let Some(warning) = commit_warning {
-            warnings.push(warning);
+        let mut notes = Vec::new();
+        if let Some(notice) = commit_durability.format_notice(&format!(
+            "Shares were published in {}",
+            output_path.display()
+        )) {
+            if commit_durability.has_errors() {
+                warnings.push(notice);
+            } else {
+                notes.push(notice);
+            }
         }
 
         if export_manifest && !lease.is_cancelled() {
@@ -999,8 +1005,12 @@ async fn split_action(
                             .and_then(|n| n.to_str())
                             .unwrap_or("recovery-card.html")
                     );
-                    if let Some(warning) = generated.durability_warning {
-                        warnings.push(warning);
+                    if let Some(notice) = generated.durability_warning {
+                        if generated.durability.has_errors() {
+                            warnings.push(notice);
+                        } else if notes.is_empty() {
+                            notes.push(notice);
+                        }
                     }
                 }
                 Err(error) => {
@@ -1014,6 +1024,10 @@ async fn split_action(
         if !warnings.is_empty() {
             completion_note.push_str("\nWarning: ");
             completion_note.push_str(&warnings.join(" "));
+        }
+        if !notes.is_empty() {
+            completion_note.push_str("\nNote: ");
+            completion_note.push_str(&notes.join(" "));
         }
 
         let _ = app.emit(
@@ -1297,18 +1311,17 @@ async fn restore_action(
         }
 
         let target_dest = Path::new(&output_dir);
-        let (restored_path, used_share_index, attempt_idx, durability_warning) =
-            restore_with_failover(
-                Some(&app),
-                &share_paths,
-                &headers,
-                cipher_suite,
-                &master_key,
-                bundle_id,
-                base_nonce_prefix,
-                target_dest,
-                &cancel,
-            )?;
+        let (outcome, used_share_index, attempt_idx) = restore_with_failover(
+            Some(&app),
+            &share_paths,
+            &headers,
+            cipher_suite,
+            &master_key,
+            bundle_id,
+            base_nonce_prefix,
+            target_dest,
+            &cancel,
+        )?;
 
         let _ = app.emit(
             "restore-progress",
@@ -1324,19 +1337,23 @@ async fn restore_action(
                 "Success [{}] (recovered via Share #{} after earlier share payload error): Files restored to {}",
                 cipher_suite.display_name(),
                 used_share_index,
-                restored_path.display()
+                outcome.path.display()
             )
         } else {
             format!(
                 "Success [{}]: Files restored to {}",
                 cipher_suite.display_name(),
-                restored_path.display()
+                outcome.path.display()
             )
         };
 
-        if let Some(warning) = durability_warning {
-            message.push_str("\nWarning: ");
-            message.push_str(&warning);
+        if let Some(notice) = outcome.durability_warning {
+            if outcome.durability.has_errors() {
+                message.push_str("\nWarning: ");
+            } else {
+                message.push_str("\nNote: ");
+            }
+            message.push_str(&notice);
         }
 
         Ok(message)
@@ -1471,7 +1488,10 @@ mod tests {
         assert_eq!(clean_during_split.removed_count, 0);
         assert_eq!(non_lock_entry_count(output), 1);
 
-        assert!(transaction.commit().unwrap().is_none());
+        let commit_durability = transaction.commit().unwrap();
+        assert!(!commit_durability.has_errors());
+        #[cfg(windows)]
+        assert!(commit_durability.dirs_unsupported > 0);
         drop(hygiene_lock);
 
         assert!(final_path.exists());
@@ -1672,25 +1692,29 @@ mod tests {
             }
 
             let cancel = AtomicBool::new(false);
-            let (restored_path, used_share_index, attempt_idx, durability_warning) =
-                restore_with_failover(
-                    None,
-                    &share_strings,
-                    &headers,
-                    suite,
-                    &master_key,
-                    headers[0].bundle_id,
-                    headers[0].base_nonce_prefix,
-                    &restore_dir,
-                    &cancel,
-                )
-                .unwrap();
+            let (outcome, used_share_index, attempt_idx) = restore_with_failover(
+                None,
+                &share_strings,
+                &headers,
+                suite,
+                &master_key,
+                headers[0].bundle_id,
+                headers[0].base_nonce_prefix,
+                &restore_dir,
+                &cancel,
+            )
+            .unwrap();
 
             assert_eq!(attempt_idx, 1);
             assert_eq!(used_share_index, 2);
-            assert!(durability_warning.is_none());
+            assert!(!outcome.durability.has_errors());
+            if outcome.durability.is_fully_synced() {
+                assert!(outcome.durability_warning.is_none());
+            } else {
+                assert!(outcome.durability_warning.is_some());
+            }
             assert_eq!(
-                fs::read(restored_path.join("important.txt")).unwrap(),
+                fs::read(outcome.path.join("important.txt")).unwrap(),
                 b"resilient threshold data"
             );
         }
@@ -1743,25 +1767,29 @@ mod tests {
             let master_key = reconstruct_key(&key_refs, 2, suite.master_key_len()).unwrap();
             let cancel = AtomicBool::new(false);
 
-            let (restored_path, used_share_index, attempt_idx, durability_warning) =
-                restore_with_failover(
-                    None,
-                    &share_strings,
-                    &headers,
-                    suite,
-                    &master_key,
-                    headers[0].bundle_id,
-                    headers[0].base_nonce_prefix,
-                    &restore_dir,
-                    &cancel,
-                )
-                .unwrap();
+            let (outcome, used_share_index, attempt_idx) = restore_with_failover(
+                None,
+                &share_strings,
+                &headers,
+                suite,
+                &master_key,
+                headers[0].bundle_id,
+                headers[0].base_nonce_prefix,
+                &restore_dir,
+                &cancel,
+            )
+            .unwrap();
 
             assert_eq!(attempt_idx, 2);
             assert_eq!(used_share_index, 3);
-            assert!(durability_warning.is_none());
+            assert!(!outcome.durability.has_errors());
+            if outcome.durability.is_fully_synced() {
+                assert!(outcome.durability_warning.is_none());
+            } else {
+                assert!(outcome.durability_warning.is_some());
+            }
             assert_eq!(
-                fs::read(restored_path.join("multi.txt")).unwrap(),
+                fs::read(outcome.path.join("multi.txt")).unwrap(),
                 b"survived two damaged shares"
             );
             assert_eq!(non_lock_entry_count(&restore_dir), 1);

@@ -191,6 +191,10 @@ jobs:
               --notes "Automated cross-platform CLI release binaries (Linux x86_64, Windows x86_64, macOS arm64 & x86_64) with SHA-256 checksums and signed SLSA build provenance." \
               --draft \
               "${PRERELEASE_FLAG[@]}"
+          else
+            gh release edit "$TAG" \
+              --repo "$REPO" \
+              --prerelease="$IS_PRERELEASE"
           fi
 
           gh release upload "$TAG" \

@@ -1,7 +1,10 @@
 use crate::fs_guard::{
-    is_symlink_or_reparse, open_verified_regular_file, read_verified_directory_entries,
+    capture_file_identity, is_symlink_or_reparse, open_verified_regular_file,
+    read_verified_directory_entries, verify_path_matches_file_identity,
 };
+use crate::hygiene::HYGIENE_LOCK_FILE_NAME;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -193,11 +196,11 @@ impl<F: FnOnce()> Read for VerifiedFileReader<'_, F> {
 }
 
 /// Appends a regular file using a best-effort per-file consistency check:
-/// captures open-handle metadata, verifies the exact byte count read into the
-/// TAR stream, probes for unexpected growth at EOF, and rechecks both handle
-/// and path metadata after reading. This detects common mid-split mutations
-/// (truncation, growth, timestamp updates, and path swaps) but is not a
-/// filesystem snapshot.
+/// captures open-handle metadata and stable file identity, verifies the exact
+/// byte count read into the TAR stream, probes for unexpected growth at EOF,
+/// and rechecks both handle metadata and path identity after reading. This
+/// detects common mid-split mutations (truncation, growth, timestamp updates,
+/// and path swaps) but is not a filesystem snapshot.
 fn append_verified_file_with_hook<W: Write, F: FnOnce()>(
     archive: &mut tar::Builder<W>,
     rel_path: &Path,
@@ -218,6 +221,7 @@ fn append_verified_file_with_hook<W: Write, F: FnOnce()>(
         ));
     }
 
+    let pre_identity = capture_file_identity(&file)?;
     let expected_size = pre_meta.len();
     let mut header = tar::Header::new_gnu();
     header.set_metadata(&pre_meta);
@@ -291,58 +295,10 @@ fn append_verified_file_with_hook<W: Write, F: FnOnce()>(
         }
     }
 
-    // 2. Re-verify the path entry to catch atomic rename/unlink replacements
-    //    before checking Unix ctime (which also changes when an open inode is unlinked).
-    let post_path_meta = fs::symlink_metadata(entry_path).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Source file disappeared or could not be re-verified after archiving ({error}): {}",
-                entry_path.display()
-            ),
-        )
-    })?;
-
-    if is_symlink_or_reparse(&post_path_meta) || !post_path_meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Detected concurrent file replacement during archiving: {}",
-                entry_path.display()
-            ),
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if post_path_meta.dev() != pre_meta.dev() || post_path_meta.ino() != pre_meta.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Detected concurrent file replacement during archiving: {}",
-                    entry_path.display()
-                ),
-            ));
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if post_path_meta.creation_time() != pre_meta.creation_time()
-            || post_path_meta.last_write_time() != pre_meta.last_write_time()
-            || post_path_meta.file_size() != pre_meta.file_size()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Detected concurrent file replacement during archiving: {}",
-                    entry_path.display()
-                ),
-            ));
-        }
-    }
+    // 2. Re-verify the path entry against the captured file identity (dev/ino
+    //    on Unix; handle-based volume serial + file index with metadata fallback
+    //    on Windows) before checking Unix ctime.
+    verify_path_matches_file_identity(entry_path, &pre_identity)?;
 
     // 3. Catch same-inode metadata or timestamp-preserving edits on Unix.
     #[cfg(unix)]
@@ -397,6 +353,26 @@ fn append_directory_no_symlinks<W: Write>(
                     entry_path.display()
                 ),
             ));
+        }
+
+        // Skip only the internal root-level Hygiene coordination lock file.
+        // Symlinks/reparse points are still rejected, and nested user files
+        // sharing the same filename are preserved.
+        if current_dir == root_dir
+            && file_type.is_file()
+            && entry.file_name() == OsStr::new(HYGIENE_LOCK_FILE_NAME)
+        {
+            let lock_meta = fs::symlink_metadata(&entry_path)?;
+            if is_symlink_or_reparse(&lock_meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Symlinks are not currently supported in source directories: {}",
+                        entry_path.display()
+                    ),
+                ));
+            }
+            continue;
         }
 
         let rel_path = entry_path
@@ -527,8 +503,57 @@ pub fn stream_directory_to_memory(src_dir: &Path, chunk_size: usize) -> Receiver
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
+
+    #[test]
+    fn archive_excludes_root_hygiene_lock_but_archives_nested_file_with_same_name() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source");
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        fs::write(source.join(HYGIENE_LOCK_FILE_NAME), b"internal lock bytes").unwrap();
+        fs::write(source.join("keep.txt"), b"user content").unwrap();
+        fs::write(nested.join(HYGIENE_LOCK_FILE_NAME), b"nested user file").unwrap();
+
+        let rx = stream_directory_to_memory(&source, 64 * 1024);
+        let mut tar_bytes = Vec::new();
+        let mut saw_end = false;
+
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ArchiveMessage::Chunk(bytes) => tar_bytes.extend_from_slice(&bytes),
+                ArchiveMessage::End => {
+                    saw_end = true;
+                    break;
+                }
+                ArchiveMessage::Cancelled => panic!("unexpected cancel"),
+                ArchiveMessage::Error(err) => panic!("unexpected archive error: {err}"),
+            }
+        }
+        assert!(saw_end);
+
+        let mut tar_reader = tar::Archive::new(Cursor::new(tar_bytes));
+        let mut paths = Vec::new();
+        for entry in tar_reader.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+            if path == format!("nested/{HYGIENE_LOCK_FILE_NAME}") {
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).unwrap();
+                assert_eq!(content, b"nested user file");
+            }
+            paths.push(path);
+        }
+
+        assert!(!paths.iter().any(|p| p == HYGIENE_LOCK_FILE_NAME));
+        assert!(paths.iter().any(|p| p == "keep.txt"));
+        assert!(paths
+            .iter()
+            .any(|p| p == &format!("nested/{HYGIENE_LOCK_FILE_NAME}")));
+    }
 
     #[test]
     fn archive_stream_stops_promptly_when_cancelled() {
