@@ -20,7 +20,9 @@ Shares created by the Desktop GUI are 100% binary-identical to and interchangeab
 
   * Source folders cannot be symlinks or contain symbolic links / Windows NTFS junctions.
 
-  * Source files are verified before and after reading to detect mid-archive modification or replacement; close apps writing to the source folder before splitting.
+  * Source files are verified before and after reading (size, timestamps, and handle-backed file identity on Unix and Windows) to detect mid-archive modification or replacement; close apps writing to the source folder before splitting.
+
+  * Any root-level internal `.ombracrux-hygiene.lock` file from an earlier Ombracrux run is automatically skipped during preflight scanning and archiving (nested user files with the same name are preserved).
 
   * Output folders cannot be inside (or equal to) the source folder.
 
@@ -98,7 +100,7 @@ The desktop window is organized into three areas:
 
 3. **What to expect at 99%:** On USB flash drives or external HDDs, the status bar will display **`Syncing shares to disk...`** while the OS flushes buffered writes physically to media (`fsync`). Wait for this flush to finish before unplugging any drive.
 
-4. Once all shares finish syncing, Ombracrux atomically commits them from hidden `.partial` files to their final `.ombracrx` filenames, flushes output directory metadata on Unix, and exports the synced manifest and recovery card under the same shared directory coordination lock.
+4. Once all shares finish syncing, Ombracrux publishes each share atomically from its hidden `.partial` file to its final `.ombracrx` filename without overwriting existing files (rolling back previously published shares on a handled commit failure; multi-share publication is not a single atomic filesystem transaction), syncs output directory metadata where supported, and exports the synced manifest and recovery card under the same shared directory coordination lock. If the platform or filesystem does not support directory metadata sync (for example, on Windows), the completion message appends a `Note:`; actual post-publish sync I/O errors append a `Warning:` while keeping published shares intact.
 
 ### Cancelling Mid-Run
 
@@ -138,13 +140,13 @@ Run a dry-run audit immediately after creating shares, and periodically every 6 
 
 4. Click **Recover & Unpack**.
 
-5. Ombracrux holds a shared directory lock, unpacks into a hidden private staging folder (`.ombracrx-restore-<hex>.tmp`) under the unified TAR policy, verifies the authenticated EOF record, syncs restored files and staged directories to disk, atomically publishes the recovered folder as `Ombracrux-Restored-<32-hex>`, and syncs parent directory metadata on Unix.
+5. Ombracrux holds a shared directory lock (`.ombracrux-hygiene.lock`), unpacks into a hidden private staging folder (`.ombracrx-restore-<hex>.tmp`) under the unified TAR policy, verifies the authenticated EOF record, syncs restored files and staged directories to disk, publishes the recovered folder as `Ombracrux-Restored-<32-hex>` using atomic no-clobber publication where supported, and syncs parent directory metadata.
 
    * If the first share's payload is corrupted, Ombracrux automatically deletes the failed staging directory, displays a failover status message, and retries the next intact share.
 
    * If all shares are corrupted, or if you click **Cancel**, the staging directory is deleted so no partial plaintext folder is ever published.
 
-   * If publication succeeds but post-publish directory sync cannot be confirmed, Ombracrux reports the restored path along with a durability warning rather than marking the restore as failed.
+   * If publication succeeds but some durability syncs were unsupported/skipped by the platform or filesystem (for example, directory sync or read-only file sync on Windows), Ombracrux reports the restored path along with an informational `Note:` (or a `Warning:` if a sync I/O error occurred) rather than marking the restore as failed.
 
 ## 6. Workflow 4: Cleaning Crash Artifacts (`Hygiene` Modal)
 
@@ -162,7 +164,7 @@ Normal errors and cancellations clean up temporary files automatically. Use **Wo
 
 4. Click **Clean Orphaned Artifacts** to remove only those verified temporary artifacts and reclaim disk space.
 
-**Cross-Process Safety Guarantee:** Hygiene checks the directory coordination lock (`.ombracrux.lock`) before deleting anything. If another Ombracrux GUI or CLI process is actively splitting, restoring, or writing manifests in that folder, Hygiene skips cleanup and leaves active temporary files untouched. Hygiene also skips symbolic links and **never** modifies or deletes completed `.ombracrx` shares, `.manifest.json` files, `.recovery-card.html` cards, or any other user files. Note that cleanup uses standard OS unlinking and does not guarantee physical flash block erasure on SSDs or USB drives.
+**Cross-Process Safety Guarantee:** Hygiene checks the directory coordination lock (`.ombracrux-hygiene.lock`) before deleting anything. If another Ombracrux GUI or CLI process is actively splitting, restoring, or writing manifests in that folder, Hygiene skips cleanup and leaves active temporary files untouched. Hygiene also skips symbolic links and **never** modifies or deletes completed `.ombracrx` shares, `.manifest.json` files, `.recovery-card.html` cards, or any other user files. Note that cleanup uses standard OS unlinking and does not guarantee physical flash block erasure on SSDs or USB drives.
 
 ## 7. Standard Operating Procedures (SOP) & Best Practices
 
@@ -197,5 +199,5 @@ Normal errors and cancellations clean up temporary files automatically. Use **Wo
 | **Share Set Error: Share mismatch** | Selected `.ombracrx` files come from different split runs. | Check filenames or open `<VaultName>.manifest.json` / `.recovery-card.html` to select shares with the same Bundle ID. |
 | **Share Set Error: Duplicate share index detected** | Two copies of the same part number (e.g., two copies of `part1`) were selected. | Deselect duplicates and choose distinct share indices (`part1`, `part2`, `part3`, ...). |
 | **Error: Output already exists. Nothing was overwritten** | Target share or manifest filename already exists in output folder. | Change the **Vault Name** or choose a clean output folder. |
-| **Hygiene skipped cleanup (directory in use)** | Another Ombracrux GUI or CLI process currently holds `.ombracrux.lock` in that folder. | Wait for the active operation to complete, then scan and clean again. |
+| **Hygiene skipped cleanup (directory in use)** | Another Ombracrux GUI or CLI process currently holds `.ombracrux-hygiene.lock` in that folder. | Wait for the active operation to complete, then scan and clean again. |
 | Orphaned hidden `.partial` or `.tmp` files after a power failure | Process terminated abruptly before cleanup could run. | Click **Hygiene** in the top bar, scan the folder, and click **Clean Orphaned Artifacts**. |
