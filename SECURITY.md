@@ -2,10 +2,10 @@
 
 ## Supported Versions
 
-Ombracrux is under active R&D. Security fixes are applied to the `main` branch and shipped in the latest tagged release (`v0.4.1-beta` / `cli-v0.4.1-beta`).
+Ombracrux is under active R&D. Security fixes are applied to the `main` branch and shipped in the latest tagged release.
 
-* **Supported Wire Format:** `v5` (multi-cipher authenticated format, shared across Desktop GUI and `ombracrux-cli`).
-* **Unsupported Wire Formats:** Legacy `v4` and earlier headers are explicitly rejected with an unsupported version error. No silent downgrade path exists.
+* **Supported Wire Format:** Current multi-cipher authenticated wire format (shared across Desktop GUI and `ombracrux-cli`).
+* **Unsupported Wire Formats:** Older legacy headers are explicitly rejected with an unsupported version error. No silent downgrade path exists.
 
 ---
 
@@ -32,7 +32,7 @@ Report vulnerabilities, memory-handling flaws, filesystem bypasses, or cryptogra
 
 ---
 
-## Wire Format Specification (`v5`)
+## Binary Wire Format Specification
 
 Every `.ombracrx` share file consists of a fixed-structure **Share Header** followed immediately by a sequence of **Length-Prefixed AEAD Payload Frames**, ending with a mandatory **Authenticated Final Closure Record**. All multi-byte integers are big-endian.
 
@@ -44,7 +44,7 @@ Every `.ombracrx` share file consists of a fixed-structure **Share Header** foll
 | Byte Offset | Size (Bytes) | Field | Description |
 | :--- | :---: | :--- | :--- |
 | `0..8` | 8 | `magic` | ASCII magic bytes identifying an Ombracrux share |
-| `8..10` | 2 | `version` | Format version (`u16` BE = `5`) |
+| `8..10` | 2 | `version` | Wire format revision (`u16` BE = `5`) |
 | `10` | 1 | `cipher_suite` | Cipher suite ID (`u8`) |
 | `11..27` | 16 | `bundle_id` | Random CSPRNG (`OsRng`) identifier shared by all shares in the vault |
 | `27` | 1 | `total_shares` | Total shares generated ($N$, `2..=255`) |
@@ -52,11 +52,11 @@ Every `.ombracrx` share file consists of a fixed-structure **Share Header** foll
 | `29` | 1 | `share_index` | 1-based unique index for this share (`1..=N`) |
 | `30..46` | 16 | `base_nonce_prefix` | Random CSPRNG (`OsRng`) nonce prefix shared by the bundle |
 | `46..48` | 2 | `ssss_len` | Byte length of `ssss_share_data` (`u16` BE: `33` or `65`) |
-| `48..(48+ssss_len)` | 33 or 65 | `ssss_share_data` | Raw Shamir fragment over $GF(2^8)$ (`blahaj`, wire-compatible with `v5`) |
+| `48..(48+ssss_len)` | 33 or 65 | `ssss_share_data` | Raw Shamir fragment over $GF(2^8)$ (`blahaj`) |
 | Last 32 bytes | 32 | `header_auth` | `HMAC-SHA256` authentication tag over all preceding header fields |
 
 #### Header Authentication & Key Derivation
-* The master key (32 bytes for 256-bit suites; 64 bytes for 512-bit Cascaded) is generated via `OsRng` and split into $N$ shares with threshold $T$ over $GF(2^8)$ using `blahaj` (with its `zeroize` feature enabled, replacing the earlier `sharks` dependency while preserving exact `v5` binary compatibility).
+* The master key (32 bytes for 256-bit suites; 64 bytes for 512-bit Cascaded) is generated via `OsRng` and split into $N$ shares with threshold $T$ over $GF(2^8)$ using `blahaj` (with its `zeroize` feature enabled).
 * A dedicated 32-byte header authentication subkey is derived from the master key via `HKDF-SHA256` (scoped to `bundle_id` and domain-separated info context).
 * `header_auth` is computed as `HMAC-SHA256` over all serialized header fields preceding the tag.
 * During `verify` and `restore`, Ombracrux reconstructs the candidate master key from the supplied Shamir fragments and verifies `header_auth` in constant time on **every supplied share header** before decrypting any payload bytes.
@@ -81,7 +81,7 @@ Every AEAD operation binds the exact chunk position, vault identity, cipher suit
 
 | Byte Offset | Size (Bytes) | Field | Value |
 | :--- | :---: | :--- | :--- |
-| `0..2` | 2 | `version` | `5u16` (BE) |
+| `0..2` | 2 | `version` | Current format revision (`5u16` BE) |
 | `2` | 1 | `cipher_suite` | Cipher suite ID (`u8`) |
 | `3` | 1 | `layer_id` | `0x00` single-layer, `0x01` cascade inner AES, `0x02` cascade outer XChaCha20 |
 | `4..20` | 16 | `bundle_id` | 16-byte bundle identifier from header |
@@ -102,7 +102,7 @@ Every AEAD operation binds the exact chunk position, vault identity, cipher suit
 * Both `verify` and `restore` fail if the final closure record is missing, fails authentication, or is followed by even a single trailing byte.
 
 #### Frozen Golden Fixtures
-* Immutable canonical `v5` binary fixtures for all three cipher suites live under `crates/ombracrux-core/tests/fixtures/v5/` and are verified on every CI run across Linux, Windows, and macOS by `golden_v5.rs` and `apps/cli/tests/interop_tests.rs`.
+* Immutable canonical binary fixtures for all three cipher suites live under `crates/ombracrux-core/tests/fixtures/` and are verified on every CI run across Linux, Windows, and macOS.
 
 ---
 
@@ -112,11 +112,11 @@ Ombracrux strives for complete transparency about what has and has not been inde
 
 | Component / Crate | Role in Ombracrux | Audit Status & Notes |
 | :--- | :--- | :--- |
-| **Ombracrux** (`ombracrux-core`, `apps/cli`, `src-tauri`) | Threshold orchestration, `v5` framing, `fs_guard`, `tar_policy`, `hygiene`, staging, GUI/CLI | **Not independently audited.** Covered by 71 automated unit, golden-fixture, streaming, and interop tests plus 3 standalone `libFuzzer` parser harnesses. |
+| **Ombracrux** (`ombracrux-core`, `apps/cli`, `src-tauri`) | Threshold orchestration, wire framing, `fs_guard`, `tar_policy`, `hygiene`, staging, GUI/CLI | **Not independently audited.** Covered by automated unit, golden-fixture, streaming, and interop tests plus 3 standalone `libFuzzer` parser harnesses. |
 | `chacha20poly1305` (RustCrypto) | Default 256-bit AEAD and outer Cascaded layer | Third-party security audit completed (NCC Group, 2020). Recommended default cipher. |
 | `aes` (RustCrypto) | Underlying AES block primitive | Third-party security audit completed (NCC Group, 2020). |
 | `aes-gcm-siv` (RustCrypto) | Optional RFC 8452 AEAD and inner Cascaded layer | **Not independently audited** as a standalone crate by a third party. Users preferring an audited cipher implementation should use the default `XChaCha20-Poly1305` suite. |
-| `blahaj` (`features = ["zeroize"]`) | Shamir's Secret Sharing over $GF(2^8)$ | **Community crate; not independently audited.** Replaced `sharks` to address random polynomial coefficient bias (`RUSTSEC`) and add zeroized share handling while preserving `v5` wire compatibility. |
+| `blahaj` (`features = ["zeroize"]`) | Shamir's Secret Sharing over $GF(2^8)$ | **Community crate; not independently audited.** Replaced `sharks` to address random polynomial coefficient bias (`RUSTSEC`) and add zeroized share handling. |
 | `hkdf`, `hmac`, `sha2`, `zeroize` (RustCrypto) | Header subkey derivation, header MAC, manifest checksums, best-effort zeroization | Widely deployed RustCrypto crates; zeroization remains subject to compiler and OS limits. |
 
 ### Supply-Chain, CI & Release Controls

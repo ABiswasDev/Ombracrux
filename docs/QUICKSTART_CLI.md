@@ -1,6 +1,6 @@
-# Ombracrux CLI Quickstart Guide (`v0.4.1-beta`)
+# Ombracrux CLI Quickstart Guide
 
-`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, `v5` binary wire format, unified TAR policy, filesystem guards, durability syncing, and cross-process Workspace Hygiene logic as the Ombracrux desktop application.
+`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, multi-cipher binary wire format, unified TAR policy, filesystem guards, durability syncing, and cross-process Workspace Hygiene logic as the Ombracrux desktop application.
 
 Shares created with `ombracrux-cli` are 100% binary-compatible with the Ombracrux Desktop GUI, and vice versa.
 
@@ -17,7 +17,7 @@ Before putting Ombracrux into cold-storage workflows, understand how the engine 
 * **No Compression & Streaming Memory Behavior:** Source directories are streamed as uncompressed TAR archives directly through a bounded in-memory channel with zeroized plaintext buffers (no plaintext `.tar` file is ever written to disk). Expect encrypted share sizes to be slightly larger than the raw folder size due to TAR headers and per-chunk AEAD framing. *(Payload buffers and durability sync batches are bounded, while TAR path-validation bookkeeping scales with the number of archived files and folders.)*
 * **Strict Symlink, Special File & Mutation Checks:** Source directories cannot contain symbolic links, Windows NTFS junctions/reparse points, FIFOs, sockets, or device files. Source files are verified on open (TOCTOU checks) and checked before and after reading to catch mid-read truncation, extension, modification, or atomic replacement. Close programs writing to the source folder before splitting.
 * **No Overwriting:** `split` and `manifest` refuse to overwrite any existing `.ombracrx`, `.manifest.json`, or `.recovery-card.html` files. `restore` always unpacks into a brand-new `Ombracrux-Restored-<32-hex>` folder inside `--output`.
-* **Wire Format `v5` Only:** `v0.4.1-beta` reads and writes `OMBRACRX` wire format `v5`. Legacy `v4` shares are explicitly rejected.
+* **Current Wire Format Only:** Older legacy share formats are explicitly rejected to prevent silent downgrade.
 * **Host Trust Boundary:** Ombracrux protects archives at rest across separated storage locations. It does **not** protect against malware or root-level adversaries on the host machine running `split` or `restore`, OS swap/hibernation paging, or physical flash/SSD wear-leveling retaining unlinked temporary blocks.
 
 ---
@@ -25,32 +25,32 @@ Before putting Ombracrux into cold-storage workflows, understand how the engine 
 ## 2. Installation & Verification
 
 ### Option A: Prebuilt Release Binary
-Download the archive matching your platform from the GitHub Releases page (`cli-v0.4.1-beta`) along with its `.sha256` checksum file:
+Download the archive matching your platform from the [GitHub Releases page](https://github.com/ABiswasDev/Ombracrux/releases) along with its `.sha256` checksum file (replace `<version>` with the downloaded release tag):
 
 ```bash
 # Linux (x86_64)
-sha256sum -c ombracrux-cli-v0.4.1-beta-linux-x86_64.tar.gz.sha256
-gh attestation verify ombracrux-cli-v0.4.1-beta-linux-x86_64.tar.gz --repo ABiswasDev/Ombracrux
-tar -xzf ombracrux-cli-v0.4.1-beta-linux-x86_64.tar.gz
+sha256sum -c ombracrux-cli-<version>-linux-x86_64.tar.gz.sha256
+gh attestation verify ombracrux-cli-<version>-linux-x86_64.tar.gz --repo ABiswasDev/Ombracrux
+tar -xzf ombracrux-cli-<version>-linux-x86_64.tar.gz
 chmod +x ombracrux-cli
 ./ombracrux-cli --version
 ```
 
 ```bash
 # macOS (Apple Silicon)
-shasum -a 256 -c ombracrux-cli-v0.4.1-beta-macos-aarch64.tar.gz.sha256
-gh attestation verify ombracrux-cli-v0.4.1-beta-macos-aarch64.tar.gz --repo ABiswasDev/Ombracrux
-tar -xzf ombracrux-cli-v0.4.1-beta-macos-aarch64.tar.gz
+shasum -a 256 -c ombracrux-cli-<version>-macos-aarch64.tar.gz.sha256
+gh attestation verify ombracrux-cli-<version>-macos-aarch64.tar.gz --repo ABiswasDev/Ombracrux
+tar -xzf ombracrux-cli-<version>-macos-aarch64.tar.gz
 chmod +x ombracrux-cli
 ./ombracrux-cli --version
 ```
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\ombracrux-cli-v0.4.1-beta-windows-x86_64.zip -Algorithm SHA256
-# Compare output against ombracrux-cli-v0.4.1-beta-windows-x86_64.zip.sha256
-gh attestation verify .\ombracrux-cli-v0.4.1-beta-windows-x86_64.zip --repo ABiswasDev/Ombracrux
-Expand-Archive .\ombracrux-cli-v0.4.1-beta-windows-x86_64.zip -DestinationPath .\ombracrux-cli
+Get-FileHash .\ombracrux-cli-<version>-windows-x86_64.zip -Algorithm SHA256
+# Compare output against ombracrux-cli-<version>-windows-x86_64.zip.sha256
+gh attestation verify .\ombracrux-cli-<version>-windows-x86_64.zip --repo ABiswasDev/Ombracrux
+Expand-Archive .\ombracrux-cli-<version>-windows-x86_64.zip -DestinationPath .\ombracrux-cli
 .\ombracrux-cli\ombracrux-cli.exe --version
 ```
 
@@ -65,7 +65,7 @@ cargo build --release -p ombracrux-cli
 
 ---
 
-## 3. Cipher Suites (`v5` Wire Format)
+## 3. Cipher Suites
 
 All cipher suites stream 1 MiB (`1,048,576` B) chunks across CPU cores in parallel batches, authenticate headers via 32-byte HMAC-SHA256, bind 41-byte per-chunk AAD, and terminate with an authenticated EOF record.
 
@@ -246,7 +246,7 @@ Empty output from `diff -rq` confirms 100% bit-for-bit identical recovery.
 
 * **Never store $T$ or more shares in the same physical location or cloud account.** Threshold security collapses if an adversary or fire can reach $T$ shares at once.
 * **Keep extra shares available during recovery.** If your threshold is 3-of-5 and you have 4 shares on hand, pass all 4 to `restore` so automatic failover has a spare intact payload if one drive has bad sectors.
-* **Use `v5` cipher choice intentionally:** Use `xchacha20` for general speed and portability, `aes256gcmsiv` for RFC 8452 nonce-misuse resistance, and `cascaded` when you want 512-bit defense-in-depth across two unrelated cipher families.
+* **Choose your cipher intentionally:** Use `xchacha20` for general speed and portability, `aes256gcmsiv` for RFC 8452 nonce-misuse resistance, and `cascaded` when you want 512-bit defense-in-depth across two unrelated cipher families.
 
 | Common Error | Cause | Resolution |
 | :--- | :--- | :--- |
@@ -257,4 +257,4 @@ Empty output from `diff -rq` confirms 100% bit-for-bit identical recovery.
 | `Insufficient disk space on destination drive` | Destination has less free space than $N \times \text{estimated share size}$. | Free up space, reduce `--shares`, or write to a larger drive. |
 | `Share mismatch: selected files do not belong to the same bundle` | Mixed shares from two different split runs. | Run `ombracrux-cli inspect` on individual files and match by `Bundle ID`. |
 | `Skipped cleanup: directory is currently in use` | Another Ombracrux CLI or GUI job holds `.ombracrux.lock` on `--dir`. | Wait for the active job to finish, then re-run `clean`. |
-| `Unsupported share format version` | Attempting to open a pre-`v5` legacy share. | Use the matching legacy version to restore, then re-split with `v0.4.1-beta`. |
+| `Unsupported share format version` | Attempting to open an older legacy share format. | Use the matching legacy release to restore, then re-split with the latest Ombracrux release. |

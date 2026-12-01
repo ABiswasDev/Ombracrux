@@ -1,18 +1,18 @@
-# Ombracrux Desktop GUI Quickstart Guide (`v0.4.1-beta`)
+# Ombracrux Desktop GUI Quickstart Guide
 
-The **Ombracrux Desktop Application** provides an offline, passwordless graphical interface for creating, auditing, and recovering Shamir threshold archive vaults (`v5` wire format) on Linux, Windows, and macOS.
+The **Ombracrux Desktop Application** provides an offline, passwordless graphical interface for creating, auditing, and recovering Shamir threshold archive vaults on Linux, Windows, and macOS.
 
 Shares created by the Desktop GUI are 100% binary-identical to and interchangeable with `ombracrux-cli`.
 
 ## 1. Operational Facts & Boundaries (Read Before Use)
 
-* **Passwordless Threshold Architecture (**$T$**-of-**$N$**):** Ombracrux never asks for a password. Every split operation generates a fresh CSPRNG master key (`256-bit` or `512-bit`), splits it mathematically across $N$ shares using Shamir's Secret Sharing (`blahaj` with zeroization), and wipes the key from memory when finished.
+* **Passwordless Threshold Architecture ($T$-of-$N$):** Ombracrux never asks for a password. Every split operation generates a fresh CSPRNG master key (`256-bit` or `512-bit`), splits it mathematically across $N$ shares using Shamir's Secret Sharing (`blahaj` with zeroization), and wipes the key from memory when finished.
 
   * Any $T$ **shares** from the same bundle are sufficient to reconstruct the key and decrypt the vault.
 
   * If you lose more than $N - T$ **shares**, recovery is **mathematically impossible**.
 
-* **Storage Capacity Requirement (**$N \times$**):** Every `.ombracrx` share stores a complete AEAD-encrypted copy of the archive alongside its unique authenticated header and Shamir fragment. Creating 5 shares of a 10 GB folder requires approximately **50 GB** of free space in the destination folder. The built-in preflight scanner calculates this exact requirement before you start.
+* **Storage Capacity Requirement ($N \times$):** Every `.ombracrx` share stores a complete AEAD-encrypted copy of the archive alongside its unique authenticated header and Shamir fragment. Creating 5 shares of a 10 GB folder requires approximately **50 GB** of free space in the destination folder. The built-in preflight scanner calculates this exact requirement before you start.
 
 * **No Plaintext Staging During Split:** Source files are streamed directly into a bounded in-memory TAR channel with zeroized plaintext buffers and encrypted across CPU cores in parallel 1 MiB batches. No temporary plaintext `.tar` file is ever created on disk. *(Payload buffers and durability sync batches are bounded, while TAR path-validation bookkeeping scales with the number of archived files and folders.)*
 
@@ -26,7 +26,7 @@ Shares created by the Desktop GUI are 100% binary-identical to and interchangeab
 
   * Existing `.ombracrx`, `.manifest.json`, and `.recovery-card.html` files are never overwritten.
 
-* **Wire Format `v5` Only:** `v0.4.1-beta` supports `OMBRACRX` format `v5`. Earlier legacy formats (`v4` and below) are rejected.
+* **Current Wire Format Only:** Older legacy share formats are explicitly rejected to prevent silent downgrade.
 
 * **Host & Media Limitations:** Ombracrux secures your archive at rest across separated drives, not against a compromised operating system, keyloggers/RAM scrapers on the host machine, OS swap files, or flash/SSD wear-leveling retaining deleted temporary blocks.
 
@@ -62,7 +62,7 @@ The desktop window is organized into three areas:
 
 3. Check the **Preflight Verified** banner at the bottom of the left card:
 
-   * Confirms file count, source size, estimated size **Per Share**, **Total (**$N \times$**)** output size, and **Available** drive space.
+   * Confirms file count, source size, estimated size **Per Share**, **Total ($N \times$)** output size, and **Available** drive space.
 
    * If free space is insufficient, the banner turns amber (**Insufficient Destination Space**) and disables the start button until you free space, reduce $N$, or choose another drive.
 
@@ -70,15 +70,15 @@ The desktop window is organized into three areas:
 
 1. **Vault Name:** Enter an identifier using ASCII letters, digits, underscores (`_`), or hyphens (`-`) (default: `Ombracrux_Vault`). Output files will be named `<VaultName>.part1.ombracrx` through `<VaultName>.partN.ombracrx`.
 
-2. **Cipher Algorithm (Wire Format v5):** Open the dropdown and select one of the three authenticated encryption profiles:
+2. **Cipher Algorithm:** Open the dropdown and select one of the three authenticated encryption profiles:
 
    * **XChaCha20-Poly1305 (256-bit, Default):** Fast, constant-time software AEAD with 192-bit extended nonce (`20 B/chunk` framing).
 
    * **AES-256-GCM-SIV (256-bit):** RFC 8452 AES with nonce-misuse resistance and hardware acceleration where supported (`20 B/chunk` framing).
 
-   * **XChaCha20-Poly1305 (AES-256-GCM-SIV) \[512-bit Cascaded\]:** Splits a 512-bit master key across two independent 256-bit AEAD layers (`36 B/chunk` framing). Recommended for maximum long-term cryptographic margin when \~2x CPU encryption time is acceptable.
+   * **XChaCha20-Poly1305 (AES-256-GCM-SIV) \[512-bit Cascaded\]:** Splits a 512-bit master key across two independent 256-bit AEAD layers (`36 B/chunk` framing). Recommended for maximum long-term cryptographic margin when ~2x CPU encryption time is acceptable.
 
-3. **Total Shares (**$N$**) & Threshold (**$T$**):**
+3. **Total Shares ($N$) & Threshold ($T$):**
 
    * Set $N$ (`2` to `255`) and $T$ (`1` to $N$).
 
@@ -116,7 +116,7 @@ Run a dry-run audit immediately after creating shares, and periodically every 6 
 
 3. Review the **Share Set Inspection** panel on the right:
 
-   * Displays the auto-detected **Cipher Suite**, selected **Share Indices** (`#1, #2, ...`), **Required (**$T$ **of** $N$**)**, **Per-share size**, and **Full verify read** total.
+   * Displays the auto-detected **Cipher Suite**, selected **Share Indices** (`#1, #2, ...`), **Required ($T$ of $N$)**, **Per-share size**, and **Full verify read** total.
 
    * Immediately flags mismatched bundles, duplicate share indices, corrupted headers, or insufficient share count.
 
@@ -180,22 +180,22 @@ Normal errors and cancellations clean up temporary files automatically. Use **Wo
 
 ### Recommended Threshold Profiles
 
-| Use Case | Recommended ($T$-of-$N$) | Can Lose | Notes | 
-| ----- | ----- | ----- | ----- | 
-| Personal backup across home + offsite + family | **2-of-3** | 1 share | Best balance of storage cost ($3\times$) and resilience. | 
-| High-value archive / inheritance / multi-site | **3-of-5** | 2 shares | Survives simultaneous loss of 2 drives while preventing any 2 colluding copies from decrypting. | 
-| Pure redundancy (NOT threshold confidentiality) | **1-of-2** | 1 share | **Warning:** Any single share decrypts the vault alone. Only use if confidentiality between share holders is not required. | 
+| Use Case | Recommended ($T$-of-$N$) | Can Lose | Notes |
+| :--- | :---: | :---: | :--- |
+| Personal backup across home + offsite + family | **2-of-3** | 1 share | Best balance of storage cost ($3\times$) and resilience. |
+| High-value archive / inheritance / multi-site | **3-of-5** | 2 shares | Survives simultaneous loss of 2 drives while preventing any 2 colluding copies from decrypting. |
+| Pure redundancy (NOT threshold confidentiality) | **1-of-2** | 1 share | **Warning:** Any single share decrypts the vault alone. Only use if confidentiality between share holders is not required. |
 
 ## 8. Troubleshooting
 
-| Symptom / Message | Likely Cause | Action | 
-| ----- | ----- | ----- | 
-| **Preflight Error: Symlinks are not currently supported** | A symbolic link or Windows NTFS junction exists inside the source directory. | Remove or resolve the symlink inside the source folder, then re-select the folder. | 
-| **Source file modified during archiving** | A file inside the source folder changed while Ombracrux was reading it. | Close applications modifying the source folder and start the split again. | 
-| **Insufficient Destination Space** banner | Free disk space is smaller than $N \times \text{estimated share size}$. | Pick a larger destination drive, reduce Total Shares ($N$), or free up space. | 
-| Progress pauses at **99%** with `Syncing shares to disk...` | OS is flushing large write caches physically to USB/external media. | Wait until status changes to `Completed!`; do **not** unplug the drive early. | 
-| **Share Set Error: Share mismatch** | Selected `.ombracrx` files come from different split runs. | Check filenames or open `<VaultName>.manifest.json` / `.recovery-card.html` to select shares with the same Bundle ID. | 
-| **Share Set Error: Duplicate share index detected** | Two copies of the same part number (e.g., two copies of `part1`) were selected. | Deselect duplicates and choose distinct share indices (`part1`, `part2`, `part3`, ...). | 
-| **Error: Output already exists. Nothing was overwritten** | Target share or manifest filename already exists in output folder. | Change the **Vault Name** or choose a clean output folder. | 
-| **Hygiene skipped cleanup (directory in use)** | Another Ombracrux GUI or CLI process currently holds `.ombracrux.lock` in that folder. | Wait for the active operation to complete, then scan and clean again. | 
-| Orphaned hidden `.partial` or `.tmp` files after a power failure | Process terminated abruptly before cleanup could run. | Click **Hygiene** in the top bar, scan the folder, and click **Clean Orphaned Artifacts**. | 
+| Symptom / Message | Likely Cause | Action |
+| :--- | :--- | :--- |
+| **Preflight Error: Symlinks are not currently supported** | A symbolic link or Windows NTFS junction exists inside the source directory. | Remove or resolve the symlink inside the source folder, then re-select the folder. |
+| **Source file modified during archiving** | A file inside the source folder changed while Ombracrux was reading it. | Close applications modifying the source folder and start the split again. |
+| **Insufficient Destination Space** banner | Free disk space is smaller than $N \times \text{estimated share size}$. | Pick a larger destination drive, reduce Total Shares ($N$), or free up space. |
+| Progress pauses at **99%** with `Syncing shares to disk...` | OS is flushing large write caches physically to USB/external media. | Wait until status changes to `Completed!`; do **not** unplug the drive early. |
+| **Share Set Error: Share mismatch** | Selected `.ombracrx` files come from different split runs. | Check filenames or open `<VaultName>.manifest.json` / `.recovery-card.html` to select shares with the same Bundle ID. |
+| **Share Set Error: Duplicate share index detected** | Two copies of the same part number (e.g., two copies of `part1`) were selected. | Deselect duplicates and choose distinct share indices (`part1`, `part2`, `part3`, ...). |
+| **Error: Output already exists. Nothing was overwritten** | Target share or manifest filename already exists in output folder. | Change the **Vault Name** or choose a clean output folder. |
+| **Hygiene skipped cleanup (directory in use)** | Another Ombracrux GUI or CLI process currently holds `.ombracrux.lock` in that folder. | Wait for the active operation to complete, then scan and clean again. |
+| Orphaned hidden `.partial` or `.tmp` files after a power failure | Process terminated abruptly before cleanup could run. | Click **Hygiene** in the top bar, scan the folder, and click **Clean Orphaned Artifacts**. |

@@ -11,14 +11,14 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%20%7C%20MACOS%20%7C%20LINUX-101622?style=for-the-badge" alt="Platform">
-  <img src="https://img.shields.io/badge/WIRE%20FORMAT-V5%20MULTI--CIPHER-0f172a?style=for-the-badge" alt="Wire Format v5">
+  <img src="https://img.shields.io/badge/CRYPTO-MULTI--CIPHER%20AEAD-0f172a?style=for-the-badge" alt="Multi-Cipher AEAD">
   <a href="LICENSE"><img src="https://img.shields.io/badge/LICENSE-POLYFORM%20NONCOMMERCIAL%201.0.0-10b981?style=for-the-badge" alt="License"></a>
 </p>
 
 <p align="center">
   <a href="docs/QUICKSTART_GUI.md">Desktop GUI Quickstart</a> &middot;
   <a href="docs/QUICKSTART_CLI.md">Headless CLI Quickstart</a> &middot;
-  <a href="SECURITY.md">Security Policy &amp; v5 Wire Spec</a> &middot;
+  <a href="SECURITY.md">Security Policy &amp; Wire Spec</a> &middot;
   <a href="https://github.com/ABiswasDev/Ombracrux/releases">GitHub Releases</a>
 </p>
 
@@ -30,13 +30,13 @@
 
 To unlock and restore the original folder, a user-defined minimum number of shares (the **Threshold**, $T$) must be brought back together to reconstruct the 256-bit (or 512-bit cascaded) master encryption key. This eliminates single points of failure without relying on passwords, cloud servers, or external key-management services.
 
-Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracrux-cli`) share the exact same `ombracrux-core` Rust engine and produce 100% interchangeable `v5` share files.
+Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracrux-cli`) share the exact same `ombracrux-core` Rust engine and produce 100% interchangeable share files.
 
 <p align="center">
-  <img src="images/screenshot.png" alt="Ombracrux Interface" width="640">
+  <img src="images/screenshot.png" alt="Ombracrux Interface" width="100%">
 </p>
 
-* **Multi-Cipher `v5` Wire Format:** Choose between `XChaCha20-Poly1305` (256-bit default), `AES-256-GCM-SIV` (256-bit RFC 8452 nonce-misuse-resistant AEAD), or `XChaCha20-Poly1305 (AES-256-GCM-SIV)` (512-bit cascaded dual-layer AEAD).
+* **Multi-Cipher Wire Format:** Choose between `XChaCha20-Poly1305` (256-bit default), `AES-256-GCM-SIV` (256-bit RFC 8452 nonce-misuse-resistant AEAD), or `XChaCha20-Poly1305 (AES-256-GCM-SIV)` (512-bit cascaded dual-layer AEAD).
 * **Parallel Streaming Payload Pipeline:** Source directories are packaged on the fly through a bounded in-memory TAR channel and encrypted or verified across CPU cores in ordered batches (up to 8 MiB per batch) via `rayon`, writing encrypted shares without creating an unencrypted temporary archive file on disk. Plaintext chunk buffers are zeroized on drop. *(Note: payload buffers are strictly bounded, while TAR path-validation bookkeeping and directory tracking scale with the number of filesystem entries.)*
 * **Desktop GUI & Headless CLI Parity:** Run interactive workflows in the desktop app or automate cold-storage backups, verification audits, and restores with `ombracrux-cli` (`split`, `inspect`, `verify`, `restore`, `manifest`, `clean`).
 * **Preflight Storage Estimator & Capacity Check:** Scans the source directory once to calculate exact TAR framing, per-share size, and total multi-share storage required, while checking destination drive free space and recalculating instantly in memory when you adjust share count or cipher suite.
@@ -51,9 +51,9 @@ Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracru
 
 ---
 
-## Cipher Suites (Wire Format `v5`)
+## Cipher Suites
 
-All three cipher suites use 1 MiB (`1,048,576` byte) plaintext chunks, `HMAC-SHA256` header authentication, and mandatory authenticated EOF records. Legacy `v4` shares are explicitly rejected to prevent silent downgrade.
+All three cipher suites use 1 MiB (`1,048,576` byte) plaintext chunks, `HMAC-SHA256` header authentication, and mandatory authenticated EOF records. Older legacy share formats are explicitly rejected to prevent silent downgrade.
 
 | Cipher Suite | CLI Value | Master Key | Header Size | Per-Chunk Framing Overhead | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -61,7 +61,7 @@ All three cipher suites use 1 MiB (`1,048,576` byte) plaintext chunks, `HMAC-SHA
 | **AES-256-GCM-SIV** | `aes256gcmsiv` (`aes-256-gcm-siv`) | 256-bit (32 B) | 113 B | 20 B (4 B len + 16 B tag) | RFC 8452 hardware-accelerated AES with nonce-misuse resistance. |
 | **Cascaded XChaCha20 + AES-256-GCM-SIV** | `cascaded` (`cascaded-xchacha20-aes256-gcm-siv`) | 512-bit (64 B) | 145 B | 36 B (4 B len + 32 B tags) | Independent 256-bit inner `AES-256-GCM-SIV` + 256-bit outer `XChaCha20-Poly1305` layers. |
 
-> **Audit Transparency Note:** While RustCrypto's `chacha20poly1305` and `aes` crates have undergone third-party security audits, the RustCrypto `aes-gcm-siv` crate, the `blahaj` Shamir crate, and Ombracrux itself have not undergone independent third-party cryptographic audits. See [SECURITY.md](SECURITY.md) for the full audit boundary and `v5` binary wire specification.
+> **Audit Transparency Note:** While RustCrypto's `chacha20poly1305` and `aes` crates have undergone third-party security audits, the RustCrypto `aes-gcm-siv` crate, the `blahaj` Shamir crate, and Ombracrux itself have not undergone independent third-party cryptographic audits. See [SECURITY.md](SECURITY.md) for the full audit boundary and binary wire specification.
 
 ---
 
@@ -69,14 +69,14 @@ All three cipher suites use 1 MiB (`1,048,576` byte) plaintext chunks, `HMAC-SHA
 
 Download pre-built desktop installers and standalone CLI archives (with `.sha256` checksum files and GitHub SLSA build provenance attestations) from the **[GitHub Releases Page](https://github.com/ABiswasDev/Ombracrux/releases)**:
 
-* **Desktop GUI Installers (`v0.4.1-beta`):**
+* **Desktop GUI Installers:**
   * **Linux:** `.deb`, `.rpm`, or `.AppImage`
   * **Windows:** `.msi` or `.exe` installer (64-bit)
   * **macOS:** `.dmg` disk image (Apple Silicon `aarch64`)
-* **Standalone Headless CLI (`cli-v0.4.1-beta` / `ombracrux-cli`):**
+* **Standalone Headless CLI (`ombracrux-cli`):**
   * **Linux (x86_64):** `.tar.gz` + `.sha256`
   * **Windows (x86_64):** `.zip` + `.sha256`
-  * **macOS (Apple Silicon `aarch64`):** `.tar.gz` + `.sha256`
+  * **macOS (Apple Silicon `aarch64` & Intel `x86_64`):** `.tar.gz` + `.sha256`
 
 Verify downloaded release binaries with both `.sha256` checksums and GitHub's SLSA provenance attestation:
 
@@ -203,8 +203,8 @@ Ombracrux is an independent implementation in **Rust** and **Tauri** inspired by
 While sharing the conceptual workflow of threshold secret recovery, Ombracrux uses its own modular Cargo workspace (`ombracrux-core`, `apps/cli`, and `src-tauri`) and adds:
 
 1. **Unified Filesystem, TAR Policy & Hygiene Guards (`fs_guard.rs`, `tar_policy.rs`, `hygiene.rs`):** Shared symlink/reparse-point rejection, Unix `O_NOFOLLOW` + `dev`/`ino` and Windows `FILE_FLAG_OPEN_REPARSE_POINT` identity verification, batched tree durability syncing, shared TAR extraction/verification policy, and cross-process locked crash-artifact cleanup.
-2. **Versioned `v5` Multi-Cipher Streaming Engine (`format.rs`, `crypto.rs`, `shares.rs`, `verify.rs`, `restore.rs`):** `blahaj` zeroized Shamir splitting, per-share `HKDF-SHA256` + `HMAC-SHA256` header authentication, redacted header debugging, 41-byte chunk AAD, parallel ordered AEAD batching via `rayon`, and frozen `v5` golden test vectors locked in CI.
-3. **Full GUI & Headless CLI Parity:** Shared `ombracrux-core` backend powering both the Tauri v2 desktop app and the standalone `ombracrux-cli` binary with cooperative cancellation, preflight estimation, recovery kit export, dry-run verification, and classified failover.
+2. **Multi-Cipher Streaming Engine (`format.rs`, `crypto.rs`, `shares.rs`, `verify.rs`, `restore.rs`):** `blahaj` zeroized Shamir splitting, per-share `HKDF-SHA256` + `HMAC-SHA256` header authentication, redacted header debugging, 41-byte chunk AAD, parallel ordered AEAD batching via `rayon`, and frozen golden test vectors locked in CI.
+3. **Full GUI & Headless CLI Parity:** Shared `ombracrux-core` backend powering both the Tauri desktop app and the standalone `ombracrux-cli` binary with cooperative cancellation, preflight estimation, recovery kit export, dry-run verification, and classified failover.
 
 ---
 
@@ -221,8 +221,8 @@ While sharing the conceptual workflow of threshold secret recovery, Ombracrux us
 * **Mitigation:** Any $T$ shares with intact headers reconstruct the master key, and every `.ombracrx` share carries an encrypted copy of the archive stream. If one selected share's payload is damaged, recovery cleans its staging folder and automatically fails over to the next selected share.
 
 ### 3. Share Tampering, Cross-Bundle Splicing, Downgrade & Truncation
-* **Threat:** An attacker alters a share index, swaps cipher suite IDs, splices chunks from another vault, truncates a stream, appends trailing bytes, or injects a legacy `v4` header.
-* **Mitigation:** Constant-time `HMAC-SHA256` authentication validates every supplied share header against the reconstructed master key before payload decryption starts. Every 1 MiB chunk binds version, cipher suite, cascade layer ID, bundle ID, chunk index, and length into a 41-byte AAD, terminated by an authenticated EOF closure record. Legacy `v4` headers and trailing bytes are rejected.
+* **Threat:** An attacker alters a share index, swaps cipher suite IDs, splices chunks from another vault, truncates a stream, appends trailing bytes, or injects a legacy format header.
+* **Mitigation:** Constant-time `HMAC-SHA256` authentication validates every supplied share header against the reconstructed master key before payload decryption starts. Every 1 MiB chunk binds format version, cipher suite, cascade layer ID, bundle ID, chunk index, and length into a 41-byte AAD, terminated by an authenticated EOF closure record. Unsupported legacy headers and trailing bytes are rejected.
 
 ### 4. Unencrypted Archive Intermediates During Encryption
 * **Threat:** Archive-then-encrypt tools write an unencrypted temporary archive file to disk before encrypting it.
@@ -252,7 +252,7 @@ While sharing the conceptual workflow of threshold secret recovery, Ombracrux us
 Ombracrux splits the encryption key into Shamir fragments while storing a complete encrypted copy of the TAR stream inside every `.ombracrx` share so any $T$ shares can recover independently:
 
 * **No Source Folder Overhead:** Encryption creates no temporary files inside your source directory.
-* **Destination Space Formula ($N \times A$):** If your source folder produces a TAR stream of size $A$ (file contents plus 512-byte TAR headers, padding, and 1024-byte EOF blocks), creating $N$ shares requires roughly **$N \times A$** bytes plus exact `v5` framing overhead:
+* **Destination Space Formula ($N \times A$):** If your source folder produces a TAR stream of size $A$ (file contents plus 512-byte TAR headers, padding, and 1024-byte EOF blocks), creating $N$ shares requires roughly **$N \times A$** bytes plus exact framing overhead:
   * **256-bit suites (`XChaCha20-Poly1305` / `AES-256-GCM-SIV`):** `113 B` header + `20 B` per 1 MiB chunk + `20 B` final EOF record per share.
   * **512-bit Cascaded suite:** `145 B` header + `36 B` per 1 MiB chunk + `36 B` final EOF record per share.
 * **Example:** A `1 GB` source archive split into `5` shares requires approximately `5 GB` of destination space (`~1 GB` per `.ombracrx` share).
@@ -269,7 +269,7 @@ Ombracrux splits the encryption key into Shamir fragments while storing a comple
 Ombracrux uses a unified **root Cargo workspace** connecting `crates/ombracrux-core`, `apps/cli`, and `src-tauri` alongside the React/TypeScript frontend, plus an isolated `fuzz/` crate for nightly `libFuzzer` harnesses.
 
 ### 1. Prerequisites
-* **Node.js:** v20+ (CI uses Node.js v24) and `npm` (required for Desktop GUI only; CLI builds need only Rust)
+* **Node.js:** v20+ and `npm` (required for Desktop GUI only; CLI builds need only Rust)
 * **Rust:** Stable toolchain (`rustup`, `cargo`, `rustfmt`, `clippy`)
 * **Linux GUI Dependencies (Ubuntu / Mint / Debian):**
 ```bash
@@ -291,13 +291,12 @@ npm run tauri dev
 ```
 
 ### 3. Running Automated Checks, Audits & Parser Fuzzing
-The repository includes **71 automated Rust unit, integration, golden-fixture, and CLI interop tests** (plus 2 explicitly ignored tests: the frozen `v5` fixture generator and a local 250-file durability benchmark) verified in CI across Linux, Windows, and macOS:
+The workspace includes automated Rust unit, integration, golden-fixture, and CLI interop tests verified in CI across Linux, Windows, and macOS, covering:
 
-* `crates/ombracrux-core` unit tests (`44` tests + `1` ignored benchmark): `blahaj` 256-bit and 512-bit Shamir splitting, `v5` header auth, redacted `Debug` output, legacy `v4` rejection, all 3 cipher suites, source-file mutation checks (truncation, extension, in-place modification, atomic replacement), unified `TarPolicyValidator` parity across `verify` and `restore`, symlink/TOCTOU guards, batched tree/directory durability syncing, locked Hygiene scanning/cleaning, cooperative cancellation, preflight size exactness, locked recovery manifest/HTML escaping, and dry-run stream verification.
-* `crates/ombracrux-core/tests/golden_v5.rs` (`3` tests + `1` ignored generator): Immutable on-disk `v5` golden share fixtures for all 3 cipher suites plus tamper, truncation, trailing-byte, and `v4` rejection checks.
-* `crates/ombracrux-core/tests/streaming.rs` (`7` tests): End-to-end streaming split, tamper, truncation, and staging cleanup tests.
-* `src-tauri` unit tests (`12` tests): Race-free `OperationControl` locking, transactional rollback, shared Hygiene lock protection during active splits, output-inside-source rejection, cancellation abort without failover, destination permission abort, and multi-share failover.
-* `apps/cli/tests/interop_tests.rs` (`5` tests): Full CLI `split`/`inspect`/`verify`/`restore`/`clean` flows across all 3 cipher suites, core library interop, cross-process active-operation Hygiene lock checks, frozen `v5` golden fixture verification, and CLI failover.
+* `crates/ombracrux-core` unit tests: `blahaj` 256-bit and 512-bit Shamir splitting, header authentication, redacted `Debug` output, legacy header rejection, all 3 cipher suites, source-file mutation checks (truncation, extension, in-place modification, atomic replacement), unified `TarPolicyValidator` parity across `verify` and `restore`, symlink/TOCTOU guards, batched tree/directory durability syncing, locked Hygiene scanning/cleaning, cooperative cancellation, preflight size exactness, locked recovery manifest/HTML escaping, and dry-run stream verification.
+* Golden fixture & streaming integration tests: immutable on-disk share fixtures for all 3 cipher suites plus tamper, truncation, trailing-byte, legacy-format rejection, and staging cleanup checks.
+* `src-tauri` unit tests: race-free `OperationControl` locking, transactional rollback, shared Hygiene lock protection during active splits, output-inside-source rejection, cancellation abort without failover, destination permission abort, and multi-share failover.
+* `apps/cli/tests/interop_tests.rs`: full CLI `split`/`inspect`/`verify`/`restore`/`clean` flows across all 3 cipher suites, core library interop, cross-process active-operation Hygiene lock checks, golden fixture verification, and CLI failover.
 
 Run all formatting, lint, test, dependency audit, and frontend build checks from the **repository root**:
 
@@ -348,7 +347,7 @@ Ombracrux/
 ├── Cargo.lock                     # Unified workspace lockfile
 ├── LICENSE                        # PolyForm Noncommercial License 1.0.0 terms
 ├── README.md                      # Project documentation, SOP, and architecture overview
-├── SECURITY.md                    # Security policy, v5 wire specification, and audit boundaries
+├── SECURITY.md                    # Security policy, wire specification, and audit boundaries
 ├── docs/
 │   ├── QUICKSTART_GUI.md          # Complete Desktop GUI guide and operational SOP
 │   └── QUICKSTART_CLI.md          # Complete Headless CLI guide and scripting SOP
@@ -362,7 +361,7 @@ Ombracrux/
 │   └── cli/                       # Standalone Headless CLI (ombracrux-cli)
 │       ├── Cargo.toml
 │       ├── src/main.rs            # split, inspect, verify, restore, manifest, clean + Ctrl+C
-│       └── tests/interop_tests.rs # End-to-end CLI, core, lock, and golden v5 interop tests
+│       └── tests/interop_tests.rs # End-to-end CLI, core, lock, and golden interop tests
 ├── crates/
 │   └── ombracrux-core/            # Shared Cryptographic & Storage Engine (ombracrux-core)
 │       ├── Cargo.toml
@@ -370,7 +369,7 @@ Ombracrux/
 │       │   ├── lib.rs             # Core module exports
 │       │   ├── archive.rs         # Bounded TAR streaming, mutation checks & cancellation
 │       │   ├── crypto.rs          # Parallel multi-cipher AEAD streaming & 41-byte AAD framing
-│       │   ├── format.rs          # v5 share header, HMAC-SHA256 auth & redacted Debug
+│       │   ├── format.rs          # Binary share header, HMAC-SHA256 auth & redacted Debug
 │       │   ├── fs_guard.rs        # Symlink/reparse-point, TOCTOU & batched durability syncs
 │       │   ├── hygiene.rs         # Cross-process .ombracrux.lock & crash-artifact cleaner
 │       │   ├── manifest.rs        # Locked, synced SHA-256 recovery manifest & HTML card
@@ -381,17 +380,17 @@ Ombracrux/
 │       │   ├── tar_policy.rs      # Unified TAR safety validator shared by verify & restore
 │       │   └── verify.rs          # In-memory parallel AEAD & TAR entry verifier
 │       └── tests/
-│           ├── fixtures/v5/       # Frozen canonical v5 binary fixtures (all 3 cipher suites)
+│           ├── fixtures/v5/       # Frozen canonical binary fixtures (all 3 cipher suites)
 │           ├── golden_v5.rs       # Golden fixture compatibility & tamper regression tests
 │           └── streaming.rs       # End-to-end streaming & staging cleanup tests
 ├── src/                           # Frontend Presentation Layer (React / TypeScript / Vite)
 │   ├── App.tsx                    # Two-column workspace UI, preflight, cancel, Hygiene modal
 │   ├── App.css                    # Obsidian & Spectral Emerald theme styling
 │   └── main.tsx                   # React DOM entry point
-└── src-tauri/                     # Tauri v2 Desktop Backend (ombracrux)
+└── src-tauri/                     # Tauri Desktop Backend (ombracrux)
     ├── Cargo.toml                 # Tauri member crate manifest
     ├── tauri.conf.json            # Window geometry, CSP security, and bundler config
-    ├── capabilities/default.json  # Tauri v2 permission scopes (dialog, opener)
+    ├── capabilities/default.json  # Tauri permission scopes (dialog, opener)
     ├── icons/                     # Application bundle icons
     └── src/
         ├── lib.rs                 # IPC commands, OperationControl cancel, failover & commits
