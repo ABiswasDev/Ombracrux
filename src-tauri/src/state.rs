@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Result as IoResult, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, State};
 
@@ -11,7 +11,14 @@ use ombracrux_core::crypto::CHUNK_SIZE;
 pub(crate) const IO_BUFFER_BYTES: usize = CHUNK_SIZE + 64;
 pub(crate) const CANCELLED_MESSAGE: &str = "Operation cancelled by user.";
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    AllowClose,
+    WaitAndDestroy,
+    AlreadyClosing,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct OperationControl {
     inner: Arc<OperationControlInner>,
 }
@@ -19,7 +26,14 @@ pub(crate) struct OperationControl {
 #[derive(Default)]
 struct OperationControlInner {
     next_id: AtomicU64,
-    active: Mutex<Option<ActiveOperation>>,
+    state: Mutex<ControlState>,
+    idle_cv: Condvar,
+}
+
+#[derive(Default)]
+struct ControlState {
+    active: Option<ActiveOperation>,
+    closing: bool,
 }
 
 struct ActiveOperation {
@@ -40,18 +54,22 @@ impl OperationControl {
     pub(crate) fn begin(&self) -> Result<OperationLease, String> {
         let mut guard = self
             .inner
-            .active
+            .state
             .lock()
             .map_err(|_| "Operation state lock was poisoned.".to_string())?;
 
-        if guard.is_some() {
+        if guard.closing {
+            return Err("Application is closing.".to_string());
+        }
+
+        if guard.active.is_some() {
             return Err("Another operation is already in progress.".to_string());
         }
 
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
 
-        *guard = Some(ActiveOperation {
+        guard.active = Some(ActiveOperation {
             id,
             cancel: Arc::clone(&cancel),
         });
@@ -66,16 +84,53 @@ impl OperationControl {
     pub(crate) fn request_cancel(&self) -> Result<bool, String> {
         let guard = self
             .inner
-            .active
+            .state
             .lock()
             .map_err(|_| "Operation state lock was poisoned.".to_string())?;
 
-        if let Some(op) = guard.as_ref() {
-            op.cancel.store(true, Ordering::Relaxed);
+        if let Some(op) = guard.active.as_ref() {
+            op.cancel.store(true, Ordering::Release);
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    pub(crate) fn request_cancel_for_close(&self) -> CloseAction {
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return CloseAction::AllowClose;
+        };
+
+        if let Some(op) = guard.active.as_ref() {
+            op.cancel.store(true, Ordering::Release);
+            if guard.closing {
+                CloseAction::AlreadyClosing
+            } else {
+                guard.closing = true;
+                CloseAction::WaitAndDestroy
+            }
+        } else {
+            CloseAction::AllowClose
+        }
+    }
+
+    pub(crate) fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return true;
+        };
+
+        let deadline = Instant::now() + timeout;
+        while guard.active.is_some() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match self.inner.idle_cv.wait_timeout(guard, remaining) {
+                Ok((next_guard, _)) => guard = next_guard,
+                Err(_) => return true,
+            }
+        }
+        true
     }
 }
 
@@ -85,16 +140,17 @@ impl OperationLease {
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Acquire)
     }
 }
 
 impl Drop for OperationLease {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.inner.active.lock()
-            && guard.as_ref().is_some_and(|op| op.id == self.id)
+        if let Ok(mut guard) = self.inner.state.lock()
+            && guard.active.as_ref().is_some_and(|op| op.id == self.id)
         {
-            *guard = None;
+            guard.active = None;
+            self.inner.idle_cv.notify_all();
         }
     }
 }
@@ -234,6 +290,7 @@ mod tests {
     fn operation_control_prevents_concurrent_runs_and_releases_on_drop() {
         let control = OperationControl::default();
         assert!(!control.request_cancel().unwrap());
+        assert_eq!(control.request_cancel_for_close(), CloseAction::AllowClose);
 
         let lease = control.begin().unwrap();
         assert!(control.begin().is_err());
@@ -245,5 +302,28 @@ mod tests {
 
         let next_lease = control.begin().unwrap();
         assert!(!next_lease.is_cancelled());
+    }
+
+    #[test]
+    fn close_guard_signals_cancel_and_wakes_when_lease_drops() {
+        let control = OperationControl::default();
+        let lease = control.begin().unwrap();
+
+        assert_eq!(
+            control.request_cancel_for_close(),
+            CloseAction::WaitAndDestroy
+        );
+        assert!(lease.is_cancelled());
+        assert_eq!(
+            control.request_cancel_for_close(),
+            CloseAction::AlreadyClosing
+        );
+        assert!(control.begin().is_err());
+
+        let waiter = control.clone();
+        let handle = std::thread::spawn(move || waiter.wait_until_idle(Duration::from_secs(2)));
+
+        drop(lease);
+        assert!(handle.join().unwrap());
     }
 }

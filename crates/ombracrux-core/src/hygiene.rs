@@ -4,17 +4,72 @@ use crate::fs_guard::{
 };
 use anyhow::{anyhow, Result};
 use std::fs::{self, File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// Persistent hidden lock file used to coordinate active split/restore jobs
-/// (shared OS lock) with Workspace Hygiene cleanup (non-blocking exclusive lock).
-/// This file is intentionally left in place and never unlinked by Hygiene so
-/// concurrent processes always coordinate on the same underlying inode/file.
+/// Hidden lock file used to coordinate active split/restore jobs (shared OS
+/// lock) with Workspace Hygiene cleanup (non-blocking exclusive lock).
+/// Automatically unlinked when the final holder exits using an inode-verified
+/// protocol on Unix and exclusive `FILE_FLAG_DELETE_ON_CLOSE` on Windows.
 pub const HYGIENE_LOCK_FILE_NAME: &str = ".ombracrux-hygiene.lock";
+
+const MAX_LOCK_ACQUIRE_ATTEMPTS: usize = 32;
+
+#[cfg(unix)]
+fn unix_lock_matches_path(file: &File, lock_path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let open_meta = file.metadata()?;
+    match fs::symlink_metadata(lock_path) {
+        Ok(path_meta) => {
+            if is_symlink_or_reparse(&path_meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to use symlink at hygiene lock path: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Ok(open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn try_remove_unused_lock_file_windows(lock_path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return false;
+    }
+
+    // Opening with `share_mode(0)` succeeds ONLY if no other process or thread
+    // currently holds an open handle to the lock file. `FILE_FLAG_DELETE_ON_CLOSE`
+    // then deletes the file atomically when this handle drops.
+    fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(lock_path)
+        .is_ok()
+}
 
 #[derive(Debug)]
 pub struct DirectoryHygieneLock {
-    file: File,
+    lock_path: PathBuf,
+    file: Option<File>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    exclusive: bool,
 }
 
 impl DirectoryHygieneLock {
@@ -26,21 +81,51 @@ impl DirectoryHygieneLock {
             .map_err(|error| anyhow!("{error}"))?;
 
         let lock_path = target_dir.join(HYGIENE_LOCK_FILE_NAME);
-        let file = open_verified_lock_file(&lock_path).map_err(|error| {
-            anyhow!(
-                "Cannot open hygiene coordination lock {}: {error}",
-                lock_path.display()
-            )
-        })?;
 
-        file.lock_shared().map_err(|error| {
-            anyhow!(
-                "Failed to acquire shared hygiene lock {}: {error}",
-                lock_path.display()
-            )
-        })?;
+        for _ in 0..MAX_LOCK_ACQUIRE_ATTEMPTS {
+            let file = open_verified_lock_file(&lock_path).map_err(|error| {
+                anyhow!(
+                    "Cannot open hygiene coordination lock {}: {error}",
+                    lock_path.display()
+                )
+            })?;
 
-        Ok(Self { file })
+            file.lock_shared().map_err(|error| {
+                anyhow!(
+                    "Failed to acquire shared hygiene lock {}: {error}",
+                    lock_path.display()
+                )
+            })?;
+
+            #[cfg(unix)]
+            {
+                match unix_lock_matches_path(&file, &lock_path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = file.unlock();
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = file.unlock();
+                        return Err(anyhow!(
+                            "Cannot verify hygiene coordination lock {}: {error}",
+                            lock_path.display()
+                        ));
+                    }
+                }
+            }
+
+            return Ok(Self {
+                lock_path,
+                file: Some(file),
+                exclusive: false,
+            });
+        }
+
+        Err(anyhow!(
+            "Could not stabilize shared hygiene coordination lock {}",
+            lock_path.display()
+        ))
     }
 
     /// Attempts to acquire a non-blocking exclusive OS-backed lock on
@@ -51,27 +136,95 @@ impl DirectoryHygieneLock {
             .map_err(|error| anyhow!("{error}"))?;
 
         let lock_path = target_dir.join(HYGIENE_LOCK_FILE_NAME);
-        let file = open_verified_lock_file(&lock_path).map_err(|error| {
-            anyhow!(
-                "Cannot open hygiene coordination lock {}: {error}",
-                lock_path.display()
-            )
-        })?;
 
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(anyhow!(
-                "Failed to acquire exclusive hygiene lock {}: {error}",
-                lock_path.display()
-            )),
+        for _ in 0..MAX_LOCK_ACQUIRE_ATTEMPTS {
+            let file = open_verified_lock_file(&lock_path).map_err(|error| {
+                anyhow!(
+                    "Cannot open hygiene coordination lock {}: {error}",
+                    lock_path.display()
+                )
+            })?;
+
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        match unix_lock_matches_path(&file, &lock_path) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let _ = file.unlock();
+                                continue;
+                            }
+                            Err(error) => {
+                                let _ = file.unlock();
+                                return Err(anyhow!(
+                                    "Cannot verify hygiene coordination lock {}: {error}",
+                                    lock_path.display()
+                                ));
+                            }
+                        }
+                    }
+
+                    return Ok(Some(Self {
+                        lock_path,
+                        file: Some(file),
+                        exclusive: true,
+                    }));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => {
+                    return Err(anyhow!(
+                        "Failed to acquire exclusive hygiene lock {}: {error}",
+                        lock_path.display()
+                    ));
+                }
+            }
         }
+
+        Err(anyhow!(
+            "Could not stabilize exclusive hygiene coordination lock {}",
+            lock_path.display()
+        ))
     }
 }
 
 impl Drop for DirectoryHygieneLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let Some(file) = self.file.take() else {
+            return;
+        };
+
+        #[cfg(unix)]
+        {
+            let can_unlink = if self.exclusive {
+                true
+            } else {
+                // Non-blocking upgrade succeeds only when no other handle holds a lock.
+                file.try_lock().is_ok()
+            };
+
+            if can_unlink {
+                if let Ok(true) = unix_lock_matches_path(&file, &self.lock_path) {
+                    let _ = fs::remove_file(&self.lock_path);
+                }
+            }
+
+            let _ = file.unlock();
+            drop(file);
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = file.unlock();
+            drop(file);
+            let _ = try_remove_unused_lock_file_windows(&self.lock_path);
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file.unlock();
+            drop(file);
+        }
     }
 }
 
@@ -79,6 +232,7 @@ impl Drop for DirectoryHygieneLock {
 pub enum HygieneArtifactKind {
     PartialShare,
     RestoreStaging,
+    HygieneLock,
 }
 
 impl HygieneArtifactKind {
@@ -86,6 +240,7 @@ impl HygieneArtifactKind {
         match self {
             Self::PartialShare => "partial_share",
             Self::RestoreStaging => "restore_staging",
+            Self::HygieneLock => "hygiene_lock",
         }
     }
 }
@@ -182,9 +337,10 @@ fn probe_active_operation(target_dir: &Path) -> Result<bool> {
 }
 
 /// Scans `target_dir` for orphaned Ombracrux crash artifacts (`.ombracrux-*.partial`
-/// files and `.ombracrx-restore-*.tmp` directories) while skipping symlinks,
-/// probing whether an active Ombracrux operation currently holds the directory lock,
-/// and leaving completed `.ombracrx` shares and user files untouched.
+/// files, `.ombracrx-restore-*.tmp` directories, and stale `.ombracrux-hygiene.lock`
+/// files) while skipping symlinks, probing whether an active Ombracrux operation
+/// currently holds the directory lock, and leaving completed `.ombracrx` shares
+/// and user files untouched.
 pub fn scan_hygiene_dir(target_dir: &Path) -> Result<HygieneScanReport> {
     ensure_real_directory(target_dir, "hygiene target folder")
         .map_err(|error| anyhow!("{error}"))?;
@@ -227,6 +383,15 @@ pub fn scan_hygiene_dir(target_dir: &Path) -> Result<HygieneScanReport> {
                 kind: HygieneArtifactKind::RestoreStaging,
                 size_bytes: size,
             });
+        } else if !active_operation && meta.file_type().is_file() && name == HYGIENE_LOCK_FILE_NAME
+        {
+            let size = meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            artifacts.push(HygieneArtifact {
+                name,
+                kind: HygieneArtifactKind::HygieneLock,
+                size_bytes: size,
+            });
         }
     }
 
@@ -240,8 +405,9 @@ pub fn scan_hygiene_dir(target_dir: &Path) -> Result<HygieneScanReport> {
     })
 }
 
-/// Removes only verified orphaned Ombracrux temporary artifacts in `target_dir`
-/// while holding a non-blocking exclusive directory coordination lock.
+/// Removes only verified orphaned Ombracrux temporary artifacts and stale
+/// coordination lock files in `target_dir` while holding a non-blocking
+/// exclusive directory coordination lock.
 /// If another split, restore, or clean operation currently holds a lock on the
 /// directory, no artifacts are deleted and `active_operation` is reported as `true`.
 pub fn clean_hygiene_dir(target_dir: &Path) -> Result<HygieneCleanReport> {
@@ -251,6 +417,15 @@ pub fn clean_hygiene_dir(target_dir: &Path) -> Result<HygieneCleanReport> {
     let lock_path = target_dir.join(HYGIENE_LOCK_FILE_NAME);
     let lock_exists = path_entry_exists(&lock_path)
         .map_err(|error| anyhow!("Cannot inspect hygiene lock path: {error}"))?;
+    let stale_lock_size = if lock_exists {
+        fs::symlink_metadata(&lock_path)
+            .ok()
+            .filter(|m| !is_symlink_or_reparse(m) && m.file_type().is_file())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     // Avoid creating a lock file in clean directories that have never hosted
     // an Ombracrux operation or temporary artifact.
@@ -263,7 +438,7 @@ pub fn clean_hygiene_dir(target_dir: &Path) -> Result<HygieneCleanReport> {
         });
     }
 
-    let Some(_exclusive_guard) = DirectoryHygieneLock::try_acquire_exclusive(target_dir)? else {
+    let Some(exclusive_guard) = DirectoryHygieneLock::try_acquire_exclusive(target_dir)? else {
         let skipped_count = count_candidate_artifacts(target_dir)?;
         return Ok(HygieneCleanReport {
             removed_count: 0,
@@ -327,6 +502,14 @@ pub fn clean_hygiene_dir(target_dir: &Path) -> Result<HygieneCleanReport> {
         }
     }
 
+    // Release and unlink the coordination lock file cleanly.
+    drop(exclusive_guard);
+
+    if lock_exists && !path_entry_exists(&lock_path).unwrap_or(true) {
+        removed_count += 1;
+        reclaimed_bytes = reclaimed_bytes.saturating_add(stale_lock_size);
+    }
+
     Ok(HygieneCleanReport {
         removed_count,
         reclaimed_bytes,
@@ -372,6 +555,7 @@ mod tests {
 
         assert!(!orphan_partial.exists());
         assert!(!orphan_staging.exists());
+        assert!(!dir.join(HYGIENE_LOCK_FILE_NAME).exists());
         assert!(good_share.exists());
         assert!(user_file.exists());
         assert!(user_dir.join("keep.dat").exists());
@@ -393,6 +577,30 @@ mod tests {
         assert_eq!(clean.removed_count, 0);
         assert_eq!(clean.skipped_count, 0);
         assert!(!dir.join(HYGIENE_LOCK_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn hygiene_detects_and_removes_stale_lockfile() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let stale_lock = dir.join(HYGIENE_LOCK_FILE_NAME);
+        fs::write(&stale_lock, b"").unwrap();
+
+        let scan = scan_hygiene_dir(dir).unwrap();
+        assert!(!scan.active_operation);
+        assert_eq!(scan.artifacts.len(), 1);
+        assert_eq!(scan.artifacts[0].kind, HygieneArtifactKind::HygieneLock);
+        assert_eq!(scan.artifacts[0].name, HYGIENE_LOCK_FILE_NAME);
+
+        let clean = clean_hygiene_dir(dir).unwrap();
+        assert!(!clean.active_operation);
+        assert_eq!(clean.removed_count, 1);
+        assert_eq!(clean.skipped_count, 0);
+        assert!(!stale_lock.exists());
+
+        let rescan = scan_hygiene_dir(dir).unwrap();
+        assert!(!rescan.active_operation);
+        assert!(rescan.artifacts.is_empty());
     }
 
     #[test]
@@ -424,14 +632,18 @@ mod tests {
 
         // Releasing only one of the two shared locks must still block cleanup.
         drop(lock_a);
+        assert!(dir.join(HYGIENE_LOCK_FILE_NAME).exists());
         let clean_still_busy = clean_hygiene_dir(dir).unwrap();
         assert!(clean_still_busy.active_operation);
         assert_eq!(clean_still_busy.removed_count, 0);
         assert!(active_partial.exists());
         assert!(active_staging.exists());
 
-        // Once all shared operation locks are released, cleanup proceeds safely.
+        // Once all shared operation locks are released, the lock file cleans up
+        // automatically and Hygiene removes the remaining temp artifacts.
         drop(lock_b);
+        assert!(!dir.join(HYGIENE_LOCK_FILE_NAME).exists());
+
         let scan_free = scan_hygiene_dir(dir).unwrap();
         assert!(!scan_free.active_operation);
 
@@ -442,8 +654,7 @@ mod tests {
         assert_eq!(clean_free.skipped_count, 0);
         assert!(!active_partial.exists());
         assert!(!active_staging.exists());
-        // The coordination lock file itself remains in place to avoid inode-unlink races.
-        assert!(dir.join(HYGIENE_LOCK_FILE_NAME).exists());
+        assert!(!dir.join(HYGIENE_LOCK_FILE_NAME).exists());
     }
 
     #[cfg(unix)]
@@ -470,6 +681,7 @@ mod tests {
         assert_eq!(clean.skipped_count, 1);
         assert!(outside.exists());
         assert!(fs::symlink_metadata(&fake_partial).is_ok());
+        assert!(!dir.join(HYGIENE_LOCK_FILE_NAME).exists());
     }
 
     #[cfg(unix)]

@@ -18,6 +18,12 @@ use zeroize::Zeroizing;
 
 const CHANNEL_CAPACITY: usize = 2;
 
+fn cancelled_io_error() -> io::Error {
+    // Never use `ErrorKind::Interrupted` here: `std::io::copy` and `Write::write_all`
+    // treat `Interrupted` as EINTR and spin forever in a tight retry loop.
+    io::Error::other("Operation cancelled by user")
+}
+
 pub enum ArchiveMessage {
     Chunk(Zeroizing<Vec<u8>>),
     End,
@@ -73,11 +79,8 @@ impl ChannelWriter {
     }
 
     fn check_cancelled(&self) -> io::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation cancelled by user",
-            ));
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
         }
         Ok(())
     }
@@ -95,8 +98,8 @@ impl ChannelWriter {
         );
 
         self.sender.send(ArchiveMessage::Chunk(chunk)).map_err(|_| {
-            if self.cancel.load(Ordering::Relaxed) {
-                io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+            if self.cancel.load(Ordering::Acquire) {
+                cancelled_io_error()
             } else {
                 io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -146,11 +149,8 @@ struct VerifiedFileReader<'a, F: FnOnce()> {
 
 impl<F: FnOnce()> Read for VerifiedFileReader<'_, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation cancelled by user",
-            ));
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
         }
 
         let count = self.file.read(buf)?;
@@ -326,21 +326,15 @@ fn append_directory_no_symlinks<W: Write>(
     current_dir: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Operation cancelled by user",
-        ));
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_io_error());
     }
 
     let entries = read_verified_directory_entries(current_dir)?;
 
     for entry in entries {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Operation cancelled by user",
-            ));
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
         }
 
         let entry_path = entry.path();
@@ -451,7 +445,7 @@ pub fn stream_directory_to_memory_cancellable(
 
         if let Err(error) = append_directory_no_symlinks(&mut archive, &src_dir, &src_dir, &cancel)
         {
-            if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 let _ = status_tx.send(ArchiveMessage::Cancelled);
             } else {
                 let _ = status_tx.send(ArchiveMessage::Error(format!(
@@ -464,7 +458,7 @@ pub fn stream_directory_to_memory_cancellable(
         let mut writer = match archive.into_inner() {
             Ok(writer) => writer,
             Err(error) => {
-                if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Acquire) {
                     let _ = status_tx.send(ArchiveMessage::Cancelled);
                 } else {
                     let _ = status_tx.send(ArchiveMessage::Error(format!(
@@ -476,7 +470,7 @@ pub fn stream_directory_to_memory_cancellable(
         };
 
         if let Err(error) = writer.flush() {
-            if error.kind() == io::ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 let _ = status_tx.send(ArchiveMessage::Cancelled);
             } else {
                 let _ = status_tx.send(ArchiveMessage::Error(format!(
@@ -587,6 +581,34 @@ mod tests {
 
         assert!(saw_cancelled);
         assert!(!saw_end);
+    }
+
+    #[test]
+    fn archive_cancels_promptly_mid_file_copy_without_spinning() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("mid_cancel.bin");
+        // Larger than `io::copy`'s internal buffer so multiple `read()` calls occur.
+        fs::write(&file_path, vec![0x77u8; 128 * 1024]).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let mut archive = tar::Builder::new(Vec::new());
+
+        let err = append_verified_file_with_hook(
+            &mut archive,
+            Path::new("mid_cancel.bin"),
+            &file_path,
+            &cancel,
+            Some(move || {
+                cancel_trigger.store(true, Ordering::Release);
+            }),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("cancelled by user"),
+            "expected cancellation error, got: {err}"
+        );
     }
 
     #[test]

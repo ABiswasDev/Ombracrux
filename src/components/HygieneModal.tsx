@@ -39,9 +39,10 @@ export function HygieneModal({
           <div>
             <h3>Workspace Hygiene</h3>
             <p>
-              Scan for orphaned <code>.ombracrux-*.partial</code> files or{" "}
-              <code>.ombracrx-restore-*.tmp</code> staging folders left behind by sudden power loss
-              or crashes.
+              Scan for orphaned <code>.ombracrux-*.partial</code> files,{" "}
+              <code>.ombracrx-restore-*.tmp</code> staging folders, or stale{" "}
+              <code>.ombracrux-hygiene.lock</code> files left behind by sudden power loss or
+              crashes.
             </p>
           </div>
           <button
@@ -100,7 +101,9 @@ export function HygieneModal({
                       <span className="hygiene-item-kind">
                         {item.kind === "partial_share"
                           ? "Partial Share File"
-                          : "Restore Staging Folder"}
+                          : item.kind === "hygiene_lock"
+                            ? "Stale Hygiene Lock File"
+                            : "Restore Staging Folder"}
                       </span>
                     </div>
                     <span className="hygiene-item-size">{formatBytes(item.size_bytes)}</span>
@@ -133,7 +136,7 @@ export function HygieneModal({
           <button
             type="button"
             className="primary-btn"
-            onClick={onClean}
+            onClick={handleCleanOrEmpty(onClean)}
             disabled={
               hygieneBusy ||
               !hygieneScan ||
@@ -147,4 +150,8 @@ export function HygieneModal({
       </div>
     </div>
   );
+}
+
+function handleCleanOrEmpty(onClean: () => void) {
+  return onClean;
 }

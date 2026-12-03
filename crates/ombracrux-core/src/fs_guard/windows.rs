@@ -4,12 +4,17 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 pub(super) type PlatformDirHandle = File;
 
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -38,6 +43,13 @@ fn to_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+fn is_transient_lock_cleanup_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION) | Some(ERROR_ACCESS_DENIED)
+    )
 }
 
 pub(super) fn capture_platform_identity(
@@ -193,20 +205,43 @@ pub(super) fn sync_regular_file(path: &Path, sym_meta: &fs::Metadata) -> io::Res
 }
 
 pub(super) fn open_lock_file_create(path: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+    let mut attempt = 0;
+    loop {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if is_transient_lock_cleanup_error(&error) && attempt < 8 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(super) fn open_lock_file_existing(path: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+    let mut attempt = 0;
+    loop {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if is_transient_lock_cleanup_error(&error) && attempt < 8 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(super) fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {

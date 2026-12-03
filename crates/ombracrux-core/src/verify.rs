@@ -18,7 +18,8 @@ pub struct VerifyReport {
 }
 
 fn cancelled_io_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+    // Never use `ErrorKind::Interrupted`: `std::io::copy` retries `Interrupted` indefinitely.
+    io::Error::other("Operation cancelled by user")
 }
 
 struct AuthenticatedVerifyReader<'a, R: Read> {

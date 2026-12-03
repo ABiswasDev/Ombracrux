@@ -78,7 +78,9 @@ fn is_destination_io_error(error: &io::Error) -> bool {
 }
 
 fn cancelled_io_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+    // Never use `ErrorKind::Interrupted`: `std::io::copy` and `tar::Entry::unpack_in`
+    // retry `Interrupted` indefinitely.
+    io::Error::other("Operation cancelled by user")
 }
 
 fn format_restore_notice(
@@ -257,9 +259,7 @@ impl<'a, R: Read> DecryptReader<'a, R> {
                     }
                 }
                 Err(error) => {
-                    if error.kind() == io::ErrorKind::Interrupted
-                        || self.cancel.load(Ordering::Relaxed)
-                    {
+                    if self.cancel.load(Ordering::Relaxed) {
                         self.cancelled = true;
                     } else {
                         self.stream_failed = true;

@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_PARALLEL_BATCH_CHUNKS: usize = 8;
@@ -24,7 +25,7 @@ pub fn parallel_batch_limit() -> usize {
 }
 
 fn cancelled_io_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+    io::Error::other("Operation cancelled by user")
 }
 
 fn derive_xchacha_nonce(prefix: &[u8; 16], chunk_index: u64) -> XNonce {
@@ -520,11 +521,18 @@ impl StreamCipher {
     }
 }
 
-fn write_frame<W: Write>(output_shares: &mut [W], ciphertext: &[u8]) -> io::Result<()> {
+fn write_frame<W: Write>(
+    output_shares: &mut [W],
+    ciphertext: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
     let length = u32::try_from(ciphertext.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Encrypted frame is too large"))?;
 
     for file in output_shares.iter_mut() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
+        }
         file.write_u32::<BigEndian>(length)?;
         file.write_all(ciphertext)?;
     }
@@ -540,7 +548,7 @@ fn flush_encrypted_batch<W: Write>(
     output_shares: &mut [W],
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Acquire) {
         pending.clear();
         return Err(cancelled_io_error());
     }
@@ -553,7 +561,7 @@ fn flush_encrypted_batch<W: Write>(
     let encrypted_frames: io::Result<Vec<Vec<u8>>> = batch
         .into_par_iter()
         .map(|(chunk_idx, plaintext)| {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 return Err(cancelled_io_error());
             }
             cipher.encrypt_chunk(bundle_id, base_nonce_prefix, chunk_idx, &plaintext)
@@ -561,10 +569,10 @@ fn flush_encrypted_batch<W: Write>(
         .collect();
 
     for ciphertext in encrypted_frames? {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Err(cancelled_io_error());
         }
-        write_frame(output_shares, &ciphertext)?;
+        write_frame(output_shares, &ciphertext, cancel)?;
     }
 
     Ok(())
@@ -597,11 +605,11 @@ pub fn encrypt_pipeline_cancellable<W: Write>(
     let mut total_plaintext_len: u64 = 0;
 
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Err(cancelled_io_error().into());
         }
 
-        match rx.recv() {
+        match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(ArchiveMessage::Chunk(plaintext)) => {
                 if plaintext.is_empty() || plaintext.len() > CHUNK_SIZE {
                     return Err(io::Error::new(
@@ -650,7 +658,7 @@ pub fn encrypt_pipeline_cancellable<W: Write>(
                     cancel,
                 )?;
 
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Acquire) {
                     return Err(cancelled_io_error().into());
                 }
 
@@ -661,7 +669,7 @@ pub fn encrypt_pipeline_cancellable<W: Write>(
                     total_plaintext_len,
                 )?;
 
-                write_frame(&mut output_shares, &final_ciphertext)?;
+                write_frame(&mut output_shares, &final_ciphertext, cancel)?;
                 break;
             }
 
@@ -673,8 +681,10 @@ pub fn encrypt_pipeline_cancellable<W: Write>(
                 return Err(io::Error::other(format!("Archive creation failed: {message}")).into());
             }
 
-            Err(_) => {
-                if cancel.load(Ordering::Relaxed) {
+            Err(RecvTimeoutError::Timeout) => continue,
+
+            Err(RecvTimeoutError::Disconnected) => {
+                if cancel.load(Ordering::Acquire) {
                     return Err(cancelled_io_error().into());
                 }
                 return Err(io::Error::new(
@@ -687,7 +697,7 @@ pub fn encrypt_pipeline_cancellable<W: Write>(
     }
 
     for file in output_shares.iter_mut() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Err(cancelled_io_error().into());
         }
         file.flush()?;
