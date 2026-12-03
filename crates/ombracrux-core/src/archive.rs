@@ -3,6 +3,7 @@ use crate::fs_guard::{
     read_verified_directory_entries, verify_path_matches_file_identity,
 };
 use crate::hygiene::HYGIENE_LOCK_FILE_NAME;
+use crate::tar_policy::validate_portable_relative_path;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -378,6 +379,9 @@ fn append_directory_no_symlinks<W: Write>(
         let rel_path = entry_path
             .strip_prefix(root_dir)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+        validate_portable_relative_path(rel_path)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
 
         if file_type.is_dir() {
             let sub_meta = fs::symlink_metadata(&entry_path)?;
@@ -785,5 +789,36 @@ mod tests {
         }
 
         assert!(saw_error, "Expected symlinked subdirectory to be rejected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_stream_rejects_windows_nonportable_filenames() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("CON.txt"), b"reserved device name").unwrap();
+
+        let rx = stream_directory_to_memory(&source, 64 * 1024);
+
+        let mut saw_error = false;
+        let mut saw_end = false;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ArchiveMessage::Error(err) => {
+                    assert!(err.contains("Windows reserved device name"));
+                    saw_error = true;
+                    break;
+                }
+                ArchiveMessage::End => {
+                    saw_end = true;
+                    break;
+                }
+                ArchiveMessage::Chunk(_) | ArchiveMessage::Cancelled => {}
+            }
+        }
+
+        assert!(saw_error);
+        assert!(!saw_end);
     }
 }

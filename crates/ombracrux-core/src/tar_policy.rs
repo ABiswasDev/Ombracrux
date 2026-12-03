@@ -23,8 +23,10 @@ enum PathSlot {
 /// Policy rules:
 /// - Only `EntryType::Regular` and `EntryType::Directory` are accepted
 ///   (symlinks, hard links, FIFOs, devices, and special entries are rejected).
-/// - Paths must be non-empty, strictly relative, and free of `..`, root, or
-///   Windows prefix components (evaluated on the resolved PAX/GNU path).
+/// - Paths must be non-empty, strictly relative, valid UTF-8, and free of `..`,
+///   root, or Windows prefix components (evaluated on the resolved PAX/GNU path).
+/// - Path segments must be portable across Windows and POSIX filesystems (no
+///   reserved DOS device names, illegal characters, or trailing dots/spaces).
 /// - Duplicate paths (including `./a.txt` vs `a.txt`) are rejected.
 /// - Conflicting file/directory paths (including `file` followed by
 ///   `file/child` or `dir/child` followed by `dir` as a file) are rejected.
@@ -129,6 +131,78 @@ impl TarPolicyValidator {
     }
 }
 
+/// Validates that a relative archive path is safe and portable across POSIX
+/// and Windows filesystems.
+pub fn validate_portable_relative_path(path: &Path) -> io::Result<()> {
+    normalize_safe_relative_components(path).map(|_| ())
+}
+
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_windows_portable_segment(segment: &str, full_path: &Path) -> io::Result<()> {
+    if segment.ends_with(' ') || segment.ends_with('.') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Archive path segment cannot end with a space or dot for cross-platform safety: {}",
+                full_path.display()
+            ),
+        ));
+    }
+
+    if segment
+        .chars()
+        .any(|ch| ch <= '\u{001F}' || matches!(ch, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Archive path contains characters disallowed on Windows: {}",
+                full_path.display()
+            ),
+        ));
+    }
+
+    if is_windows_reserved_device_name(segment) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Archive path uses a Windows reserved device name: {}",
+                full_path.display()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 fn normalize_safe_relative_components(path: &Path) -> io::Result<Vec<OsString>> {
     if path.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -148,6 +222,13 @@ fn normalize_safe_relative_components(path: &Path) -> io::Result<Vec<OsString>> 
                         format!("Unsafe archive entry path detected: {}", path.display()),
                     ));
                 }
+                let name = segment.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Archive entry path is not valid UTF-8: {}", path.display()),
+                    )
+                })?;
+                validate_windows_portable_segment(name, path)?;
                 normalized.push(segment.to_os_string());
             }
             Component::CurDir => {}
@@ -172,6 +253,7 @@ fn normalize_safe_relative_components(path: &Path) -> io::Result<Vec<OsString>> 
 
 #[cfg(test)]
 mod tests {
+    use super::validate_portable_relative_path;
     use crate::archive::ArchiveMessage;
     use crate::crypto::encrypt_pipeline;
     use crate::format::CipherSuite;
@@ -179,6 +261,7 @@ mod tests {
     use crate::verify::verify_payload_stream;
     use std::fs;
     use std::io::Cursor;
+    use std::path::Path;
     use std::sync::mpsc::sync_channel;
     use tempfile::tempdir;
     use zeroize::Zeroizing;
@@ -423,5 +506,51 @@ mod tests {
         );
         pax_escape.extend_from_slice(&[0u8; 1024]);
         assert_both_verify_and_restore_reject(pax_escape, "Unsafe archive entry path");
+    }
+
+    #[test]
+    fn verify_and_restore_identically_reject_windows_nonportable_paths() {
+        // Legitimate lookalike filenames and dotfiles remain allowed.
+        for valid in [
+            ".gitignore",
+            "nested/.ombracrux.lock",
+            "console.txt",
+            "auxiliary.md",
+            "null.bin",
+            "com10.log",
+            "archive.tar.gz",
+        ] {
+            validate_portable_relative_path(Path::new(valid))
+                .unwrap_or_else(|e| panic!("expected '{valid}' to be allowed, got: {e}"));
+        }
+
+        // Windows reserved device names (with or without extensions, case-insensitive).
+        for (bad_name, expected_msg) in [
+            (b"CON".as_slice(), "Windows reserved device name"),
+            (b"con.txt".as_slice(), "Windows reserved device name"),
+            (b"NUL.tar.gz".as_slice(), "Windows reserved device name"),
+            (b"sub/LPT9.dat".as_slice(), "Windows reserved device name"),
+            (b"AUX/file.txt".as_slice(), "Windows reserved device name"),
+            (
+                b"report:final.txt".as_slice(),
+                "characters disallowed on Windows",
+            ),
+            (b"query?.txt".as_slice(), "characters disallowed on Windows"),
+            (
+                b"pipe|name.txt".as_slice(),
+                "characters disallowed on Windows",
+            ),
+            (b"trailing.".as_slice(), "cannot end with a space or dot"),
+            (b"trailing ".as_slice(), "cannot end with a space or dot"),
+            (
+                b"dir./file.txt".as_slice(),
+                "cannot end with a space or dot",
+            ),
+        ] {
+            let mut tar_bytes = Vec::new();
+            append_raw_tar_entry(&mut tar_bytes, bad_name, tar::EntryType::Regular, b"data");
+            tar_bytes.extend_from_slice(&[0u8; 1024]);
+            assert_both_verify_and_restore_reject(tar_bytes, expected_msg);
+        }
     }
 }

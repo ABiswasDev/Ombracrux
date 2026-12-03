@@ -1,6 +1,7 @@
 use crate::crypto::CHUNK_SIZE;
 use crate::format::CipherSuite;
 use crate::hygiene::HYGIENE_LOCK_FILE_NAME;
+use crate::tar_policy::validate_portable_relative_path;
 use anyhow::{anyhow, Result};
 use std::ffi::OsStr;
 use std::fs;
@@ -108,6 +109,8 @@ fn scan_directory_recursive(
         let rel_path = entry_path
             .strip_prefix(root_dir)
             .map_err(|error| anyhow!("Failed to compute relative path: {error}"))?;
+
+        validate_portable_relative_path(rel_path)?;
         let long_path_bytes = gnu_longlink_overhead(rel_path)?;
 
         if file_type.is_dir() {
@@ -342,6 +345,32 @@ mod tests {
         assert!(err
             .to_string()
             .contains("Symlinks are not currently supported"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_rejects_windows_nonportable_filenames() {
+        for (rel_path, expected_msg) in [
+            ("CON.txt", "Windows reserved device name"),
+            ("AUX/nested.txt", "Windows reserved device name"),
+            ("query?.txt", "characters disallowed on Windows"),
+            ("trailing.", "cannot end with a space or dot"),
+        ] {
+            let temp = tempdir().unwrap();
+            let target = temp.path().join(rel_path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, b"nonportable").unwrap();
+
+            let err = scan_preflight(temp.path(), 2, CipherSuite::XChaCha20Poly1305)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(expected_msg),
+                "expected '{expected_msg}' for '{rel_path}', got: {err}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::format::{CipherSuite, ShareHeader};
 use crate::fs_guard::{
     ensure_real_directory, path_entry_exists, publish_noclobber, sync_directory, DurabilityReport,
-    SyncStatus,
+    PublishMethod, SyncStatus,
 };
 use crate::hygiene::DirectoryHygieneLock;
 use anyhow::{anyhow, Result};
@@ -38,6 +38,7 @@ pub struct RecoveryManifest {
 pub struct GeneratedRecoveryFiles {
     pub manifest_path: PathBuf,
     pub html_card_path: PathBuf,
+    pub publish_method: PublishMethod,
     pub durability: DurabilityReport,
     pub durability_warning: Option<String>,
 }
@@ -379,7 +380,7 @@ fn create_staged_temp_file(output_dir: &Path, contents: &[u8]) -> Result<PathBuf
     ))
 }
 
-fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Result<()> {
+fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Result<PublishMethod> {
     if path_entry_exists(final_path)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -393,7 +394,7 @@ fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Res
     match fs::hard_link(temp_path, final_path) {
         Ok(()) => {
             let _ = fs::remove_file(temp_path);
-            Ok(())
+            Ok(PublishMethod::AtomicNoClobber)
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
         Err(error)
@@ -406,9 +407,34 @@ fn publish_staged_file_noclobber(temp_path: &Path, final_path: &Path) -> io::Res
         {
             // Filesystems without hard-link support use atomic no-clobber
             // publication where available (falling back only on FAT/exFAT/FUSE).
-            publish_noclobber(temp_path, final_path).map(|_| ())
+            publish_noclobber(temp_path, final_path)
         }
         Err(error) => Err(error),
+    }
+}
+
+fn format_manifest_notice(
+    output_dir: &Path,
+    durability: &DurabilityReport,
+    publish_method: PublishMethod,
+) -> Option<String> {
+    let summary = format!(
+        "Recovery manifest and card were published in {}",
+        output_dir.display()
+    );
+    let base_notice = durability.format_notice(&summary);
+
+    if publish_method == PublishMethod::CheckedRenameFallback {
+        match base_notice {
+            Some(notice) => Some(format!(
+                "{notice} Atomic no-clobber rename is unsupported on this filesystem; fell back to a rechecked rename."
+            )),
+            None => Some(format!(
+                "{summary}; atomic no-clobber rename is unsupported on this filesystem, so publication fell back to a rechecked rename."
+            )),
+        }
+    } else {
+        base_notice
     }
 }
 
@@ -463,23 +489,37 @@ pub fn write_recovery_files_locked(
         }
     };
 
-    if let Err(error) = publish_staged_file_noclobber(&json_tmp, &manifest_path) {
-        let _ = fs::remove_file(&json_tmp);
-        let _ = fs::remove_file(&html_tmp);
-        return Err(anyhow!(
-            "Could not publish {}: {error}",
-            manifest_path.display()
-        ));
-    }
+    let json_publish = match publish_staged_file_noclobber(&json_tmp, &manifest_path) {
+        Ok(method) => method,
+        Err(error) => {
+            let _ = fs::remove_file(&json_tmp);
+            let _ = fs::remove_file(&html_tmp);
+            return Err(anyhow!(
+                "Could not publish {}: {error}",
+                manifest_path.display()
+            ));
+        }
+    };
 
-    if let Err(error) = publish_staged_file_noclobber(&html_tmp, &html_card_path) {
-        let _ = fs::remove_file(&html_tmp);
-        let _ = fs::remove_file(&manifest_path);
-        return Err(anyhow!(
-            "Could not publish {}: {error}",
-            html_card_path.display()
-        ));
-    }
+    let html_publish = match publish_staged_file_noclobber(&html_tmp, &html_card_path) {
+        Ok(method) => method,
+        Err(error) => {
+            let _ = fs::remove_file(&html_tmp);
+            let _ = fs::remove_file(&manifest_path);
+            return Err(anyhow!(
+                "Could not publish {}: {error}",
+                html_card_path.display()
+            ));
+        }
+    };
+
+    let publish_method = if json_publish == PublishMethod::CheckedRenameFallback
+        || html_publish == PublishMethod::CheckedRenameFallback
+    {
+        PublishMethod::CheckedRenameFallback
+    } else {
+        PublishMethod::AtomicNoClobber
+    };
 
     let mut durability = DurabilityReport::default();
     durability.record_file(SyncStatus::Synced);
@@ -492,14 +532,12 @@ pub fn write_recovery_files_locked(
         Err(error) => durability.record_error(format!("{}: {error}", output_dir.display())),
     }
 
-    let durability_warning = durability.format_notice(&format!(
-        "Recovery manifest and card were published in {}",
-        output_dir.display()
-    ));
+    let durability_warning = format_manifest_notice(output_dir, &durability, publish_method);
 
     Ok(GeneratedRecoveryFiles {
         manifest_path,
         html_card_path,
+        publish_method,
         durability,
         durability_warning,
     })
@@ -546,7 +584,9 @@ mod tests {
             assert!(!generated.durability.has_errors());
             assert_eq!(generated.durability.files_synced, 2);
 
-            if generated.durability.is_fully_synced() {
+            if generated.durability.is_fully_synced()
+                && generated.publish_method == PublishMethod::AtomicNoClobber
+            {
                 assert!(generated.durability_warning.is_none());
             } else {
                 assert!(generated.durability_warning.is_some());
