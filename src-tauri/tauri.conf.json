@@ -1,6 +1,6 @@
 {
   "productName": "Ombracrux",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "identifier": "com.ombraveil.ombracrux",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "Ombracrux 0.4.1",
+        "title": "Ombracrux 0.4.3",
         "width": 1020,
         "height": 740,
         "minWidth": 880,

@@ -405,7 +405,7 @@ function App() {
           <div className="brand-subtitle">
             <span>SHAMIR THRESHOLD ARCHIVE ENGINE</span>
             <span className="dot">•</span>
-            <span>V0.4.1</span>
+            <span>V0.4.3</span>
           </div>
           <div className="brand-accent-line" aria-hidden="true">
             <span className="emblem-line"></span>
