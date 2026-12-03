@@ -2,7 +2,7 @@ use crate::crypto::{parallel_batch_limit, StreamCipher, CHUNK_SIZE};
 use crate::format::CipherSuite;
 use crate::fs_guard::{
     create_private_staging_dir, ensure_real_directory, publish_noclobber, remove_dir_no_symlinks,
-    sync_directory, sync_tree_no_symlinks, DurabilityReport,
+    sync_directory, sync_tree_no_symlinks, DurabilityReport, PublishMethod,
 };
 use crate::hygiene::DirectoryHygieneLock;
 use crate::tar_policy::TarPolicyValidator;
@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreOutcome {
     pub path: PathBuf,
+    pub publish_method: PublishMethod,
     pub durability: DurabilityReport,
     pub durability_warning: Option<String>,
 }
@@ -78,6 +79,28 @@ fn is_destination_io_error(error: &io::Error) -> bool {
 
 fn cancelled_io_error() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Operation cancelled by user")
+}
+
+fn format_restore_notice(
+    final_path: &Path,
+    durability: &DurabilityReport,
+    publish_method: PublishMethod,
+) -> Option<String> {
+    let summary = format!("Restored files were published to {}", final_path.display());
+    let base_notice = durability.format_notice(&summary);
+
+    if publish_method == PublishMethod::CheckedRenameFallback {
+        match base_notice {
+            Some(notice) => Some(format!(
+                "{notice} Atomic no-clobber directory rename is unsupported on this filesystem; fell back to a rechecked rename."
+            )),
+            None => Some(format!(
+                "{summary}; atomic no-clobber directory rename is unsupported on this filesystem, so publication fell back to a rechecked rename."
+            )),
+        }
+    } else {
+        base_notice
+    }
 }
 
 struct DecryptReader<'a, R: Read> {
@@ -442,10 +465,13 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         }
     };
 
-    if let Err(error) = publish_noclobber(&staging_path, &final_path) {
-        let _ = remove_dir_no_symlinks(&staging_path);
-        return Err(RestoreError::Destination(error));
-    }
+    let publish_method = match publish_noclobber(&staging_path, &final_path) {
+        Ok(method) => method,
+        Err(error) => {
+            let _ = remove_dir_no_symlinks(&staging_path);
+            return Err(RestoreError::Destination(error));
+        }
+    };
 
     // Publication already succeeded; record parent directory durability outcome
     // without falsely reporting publication failure.
@@ -454,13 +480,11 @@ pub fn restore_pipeline_classified_cancellable<R: Read>(
         Err(error) => durability.record_error(format!("{}: {error}", output_root.display())),
     }
 
-    let durability_warning = durability.format_notice(&format!(
-        "Restored files were published to {}",
-        final_path.display()
-    ));
+    let durability_warning = format_restore_notice(&final_path, &durability, publish_method);
 
     Ok(RestoreOutcome {
         path: final_path,
+        publish_method,
         durability,
         durability_warning,
     })
@@ -562,7 +586,9 @@ mod tests {
         assert!(!outcome.durability.has_errors());
         assert_eq!(outcome.durability.files_synced, 1);
 
-        if outcome.durability.is_fully_synced() {
+        if outcome.durability.is_fully_synced()
+            && outcome.publish_method == PublishMethod::AtomicNoClobber
+        {
             assert!(outcome.durability_warning.is_none());
         } else {
             assert!(outcome.durability_warning.is_some());
