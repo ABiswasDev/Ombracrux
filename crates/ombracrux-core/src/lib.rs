@@ -9,7 +9,9 @@ pub mod restore;
 pub mod shares;
 pub mod split;
 pub mod tar_policy;
+pub mod transaction;
 pub mod verify;
 
 pub use format::CipherSuite;
 pub use hygiene::DirectoryHygieneLock;
+pub use transaction::ShareOutputTransaction;
