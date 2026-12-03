@@ -15,26 +15,34 @@ pub const HYGIENE_LOCK_FILE_NAME: &str = ".ombracrux-hygiene.lock";
 
 const MAX_LOCK_ACQUIRE_ATTEMPTS: usize = 32;
 
-#[cfg(unix)]
-fn unix_lock_matches_path(file: &File, lock_path: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
+fn verify_lock_matches_path(file: &File, lock_path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-    let open_meta = file.metadata()?;
-    match fs::symlink_metadata(lock_path) {
-        Ok(path_meta) => {
-            if is_symlink_or_reparse(&path_meta) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "Refusing to use symlink at hygiene lock path: {}",
-                        lock_path.display()
-                    ),
-                ));
+        let open_meta = file.metadata()?;
+        match fs::symlink_metadata(lock_path) {
+            Ok(path_meta) => {
+                if is_symlink_or_reparse(&path_meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Refusing to use symlink at hygiene lock path: {}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                Ok(open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino())
             }
-            Ok(open_meta.dev() == path_meta.dev() && open_meta.ino() == path_meta.ino())
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (file, lock_path);
+        Ok(true)
     }
 }
 
@@ -97,29 +105,26 @@ impl DirectoryHygieneLock {
                 )
             })?;
 
-            #[cfg(unix)]
-            {
-                match unix_lock_matches_path(&file, &lock_path) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let _ = file.unlock();
-                        continue;
-                    }
-                    Err(error) => {
-                        let _ = file.unlock();
-                        return Err(anyhow!(
-                            "Cannot verify hygiene coordination lock {}: {error}",
-                            lock_path.display()
-                        ));
-                    }
+            match verify_lock_matches_path(&file, &lock_path) {
+                Ok(true) => {
+                    return Ok(Self {
+                        lock_path,
+                        file: Some(file),
+                        exclusive: false,
+                    });
+                }
+                Ok(false) => {
+                    let _ = file.unlock();
+                    continue;
+                }
+                Err(error) => {
+                    let _ = file.unlock();
+                    return Err(anyhow!(
+                        "Cannot verify hygiene coordination lock {}: {error}",
+                        lock_path.display()
+                    ));
                 }
             }
-
-            return Ok(Self {
-                lock_path,
-                file: Some(file),
-                exclusive: false,
-            });
         }
 
         Err(anyhow!(
@@ -146,31 +151,26 @@ impl DirectoryHygieneLock {
             })?;
 
             match file.try_lock() {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        match unix_lock_matches_path(&file, &lock_path) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                let _ = file.unlock();
-                                continue;
-                            }
-                            Err(error) => {
-                                let _ = file.unlock();
-                                return Err(anyhow!(
-                                    "Cannot verify hygiene coordination lock {}: {error}",
-                                    lock_path.display()
-                                ));
-                            }
-                        }
+                Ok(()) => match verify_lock_matches_path(&file, &lock_path) {
+                    Ok(true) => {
+                        return Ok(Some(Self {
+                            lock_path,
+                            file: Some(file),
+                            exclusive: true,
+                        }));
                     }
-
-                    return Ok(Some(Self {
-                        lock_path,
-                        file: Some(file),
-                        exclusive: true,
-                    }));
-                }
+                    Ok(false) => {
+                        let _ = file.unlock();
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = file.unlock();
+                        return Err(anyhow!(
+                            "Cannot verify hygiene coordination lock {}: {error}",
+                            lock_path.display()
+                        ));
+                    }
+                },
                 Err(TryLockError::WouldBlock) => return Ok(None),
                 Err(TryLockError::Error(error)) => {
                     return Err(anyhow!(
@@ -203,10 +203,8 @@ impl Drop for DirectoryHygieneLock {
                 file.try_lock().is_ok()
             };
 
-            if can_unlink {
-                if let Ok(true) = unix_lock_matches_path(&file, &self.lock_path) {
-                    let _ = fs::remove_file(&self.lock_path);
-                }
+            if can_unlink && matches!(verify_lock_matches_path(&file, &self.lock_path), Ok(true)) {
+                let _ = fs::remove_file(&self.lock_path);
             }
 
             let _ = file.unlock();
