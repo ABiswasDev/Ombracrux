@@ -5,7 +5,7 @@
 <h1 align="center">OMBRACRUX: Passwordless Threshold Folder Encryption (GUI + CLI)</h1>
 
 <p align="center">
-  <strong>Offline, Zero-Trust Encrypted Backups &amp; Cold Storage via Shamir's Secret Sharing</strong><br>
+  <strong>Offline, Local-First Passwordless Threshold Backups &amp; Cold Storage via Shamir's Secret Sharing</strong><br>
   <em>Split and encrypt sensitive folders across multiple drives with no password—Lord Voldemort style.</em>
 </p>
 
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ABiswasDev/Ombracrux/releases/latest">Download Latest Release</a> &middot;
+  <a href="https://github.com/ABiswasDev/Ombracrux/releases/">Download Latest Release</a> &middot;
   <a href="docs/QUICKSTART_GUI.md">Desktop GUI Quickstart</a> &middot;
   <a href="docs/QUICKSTART_CLI.md">Headless CLI Quickstart</a> &middot;
   <a href="SECURITY.md">Security Policy &amp; Wire Spec</a>
@@ -32,10 +32,10 @@ Standard encryption tools force a single point of failure: if you forget your pa
 
 * Store 5 encrypted `.ombracrx` share files in 5 different places (USB drives, external HDDs, family members, safe deposit boxes, or separate cloud accounts).
 * **Any 3 shares** unlock and restore your original folder intact.
-* **1 or 2 stolen shares** reveal nothing about your files.
+* **Fewer than $T$ stolen shares** cannot reconstruct the master key or decrypt your files (share headers and approximate encrypted archive size remain observable).
 * **Up to 2 lost or corrupted drives** will not stop you from recovering everything.
 
-Available as both a **cross-platform Desktop App** (Windows, macOS, Linux) and a **standalone CLI** (`ombracrux-cli`), built on a zero-trust, local-first Rust engine with no cloud accounts or telemetry.
+Available as both a **cross-platform Desktop App** (Windows, macOS, Linux) and a **standalone CLI** (`ombracrux-cli`), built on an offline, local-first Rust engine with zero trust required in individual drives, cloud providers, or custodians (no cloud accounts or telemetry).
 
 <p align="center">
   <img src="images/screenshot.png" alt="Ombracrux desktop app encrypting and splitting a folder into Shamir threshold backup shares" width="100%">
@@ -50,7 +50,7 @@ Available as both a **cross-platform Desktop App** (Windows, macOS, Linux) and a
 | **Family & Digital Inheritance** | Leave legal documents, deeds, medical records, or recovery codes so loved ones can unlock them together without giving any single person access today. | **2-of-3** or **3-of-5** (give shares to spouse, sibling, lawyer, and home safe) |
 | **Personal Cold-Storage Backups** | Protect tax archives, passports, family photos, and private records across separate drives without risking a forgotten passphrase years later. | **2-of-3** (home SSD + fireproof safe USB + trusted relative's house) |
 | **Crypto Seed & Key Cold Backups** | Store hardware wallet recovery files, PGP keys, or SSH backups across multiple physical locations so no single theft compromises your keys. | **3-of-5** with **512-bit Cascaded** cipher + printable recovery card |
-| **Journalists, Researchers & Legal Teams** | Archive sensitive source material or case folders locally under a zero-trust workflow where no single custodian can unilaterally decrypt the archive. | **3-of-5** or **4-of-7** across separate custodians |
+| **Journalists, Researchers & Legal Teams** | Archive sensitive source material or case folders locally so no single custodian can unilaterally decrypt the archive. | **3-of-5** or **4-of-7** across separate custodians |
 | **Sysadmins & Homelab Automation** | Script offline, passwordless server config and vault backups with automated `verify` bit-rot checks via cron or CI. | `ombracrux-cli split` + periodic `ombracrux-cli verify` |
 
 ---
@@ -87,15 +87,21 @@ gh attestation verify <downloaded-artifact> --repo ABiswasDev/Ombracrux
 
 > **Release Note:** Active development happens on the `main` branch. If new features or hardening updates have been merged after the latest tagged release, build from `main` or wait for the next tagged release asset.
 
+### Release Channels: Stable vs. Testing
+
+* **Stable Releases (`vX.Y.Z` / `cli-vX.Y.Z`):** Standard tagged releases (such as `v0.4.3` and `cli-v0.4.3`) have passed the full 3-OS CI security, interop, and golden-fixture suite. Use the latest stable release from [GitHub Releases](https://github.com/ABiswasDev/Ombracrux/releases) for real backups and cold-storage archives.
+* **Testing & Pre-Release Builds (`-beta`, `-rc`, or `main`):** Tags containing `-beta` or `-rc` (published as GitHub Pre-releases) and untagged builds compiled from `main` contain in-progress hardening or UI changes. Use these only for testing on sample data, not for long-term archival.
+* **Vault Compatibility:** Stable releases on wire format revision 5 maintain forward read compatibility so vaults created with `v0.4.3` remain verifiable and restorable in future versions.
+
 ---
 
 ## Technical Overview & Features
 
 **Ombracrux** is an offline, cross-platform desktop application and standalone headless CLI built with **Rust** and **Tauri**. It combines **Shamir's Secret Sharing ($T$-of-$N$)** over $GF(2^8)$ with parallel, chunk-indexed authenticated streaming encryption to split a directory into distributed cryptographic share files (`.ombracrx`).
 
-Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracrux-cli`) share the exact same `ombracrux-core` Rust engine and produce 100% interchangeable share files.
+Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracrux-cli`) share the exact same `ombracrux-core` Rust engine and produce 100% interchangeable v5 share files.
 
-* **Multi-Cipher Wire Format:** Choose between `XChaCha20-Poly1305` (256-bit default), `AES-256-GCM-SIV` (256-bit RFC 8452 nonce-misuse-resistant AEAD), or `XChaCha20-Poly1305 (AES-256-GCM-SIV)` (512-bit cascaded dual-layer AEAD).
+* **Multi-Cipher Wire Format:** Choose between `XChaCha20-Poly1305` (256-bit default), `AES-256-GCM-SIV` (256-bit RFC 8452 nonce-misuse-resistant AEAD), or `XChaCha20-Poly1305 (AES-256-GCM-SIV)` (512-bit combined master key across two independent 256-bit AEAD layers).
 * **Parallel Streaming Payload Pipeline:** Source directories are packaged on the fly through a bounded in-memory TAR channel and encrypted or verified across CPU cores in ordered batches (up to 8 MiB per batch) via `rayon`, writing encrypted shares without creating an unencrypted temporary archive file on disk. Plaintext chunk buffers are zeroized on drop. *(Note: payload buffers are strictly bounded, while TAR path-validation bookkeeping and directory tracking scale with the number of filesystem entries.)*
 * **Shared Cryptographic Engine and GUI/CLI Interoperability:** Run interactive workflows in the desktop app or automate cold-storage backups, verification audits, and restores with `ombracrux-cli` (`split`, `inspect`, `verify`, `restore`, `manifest`, `clean`). Both interfaces link against `ombracrux-core` and produce 100% interchangeable v5 `.ombracrx` shares.
 * **Preflight Storage Estimator & Capacity Check:** The preflight scanner performs a single-pass directory scan to calculate TAR framing, per-share size, and total storage requirements, while checking destination drive free space. Configuration changes recalculate estimates in memory without rescanning, and the split operation performs a fresh validation scan before archiving.
@@ -117,8 +123,8 @@ All three cipher suites use 1 MiB (`1,048,576` byte) plaintext chunks, `HMAC-SHA
 | Cipher Suite | CLI Value | Master Key | Header Size | Per-Chunk Framing Overhead | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **XChaCha20-Poly1305** *(Default)* | `xchacha20` (`xchacha20-poly1305`) | 256-bit (32 B) | 113 B | 20 B (4 B len + 16 B tag) | Constant-time software AEAD with 192-bit extended nonce; recommended default. |
-| **AES-256-GCM-SIV** | `aes256gcmsiv` (`aes-256-gcm-siv`) | 256-bit (32 B) | 113 B | 20 B (4 B len + 16 B tag) | RFC 8452 hardware-accelerated AES with nonce-misuse resistance. |
-| **Cascaded XChaCha20 + AES-256-GCM-SIV** | `cascaded` (`cascaded-xchacha20-aes256-gcm-siv`) | 512-bit (64 B) | 145 B | 36 B (4 B len + 32 B tags) | Independent 256-bit inner `AES-256-GCM-SIV` + 256-bit outer `XChaCha20-Poly1305` layers. |
+| **AES-256-GCM-SIV** | `aes256gcmsiv` (`aes-256-gcm-siv`) | 256-bit (32 B) | 113 B | 20 B (4 B len + 16 B tag) | RFC 8452 AES with nonce-misuse resistance and hardware acceleration where supported by the CPU. |
+| **Cascaded XChaCha20 + AES-256-GCM-SIV** | `cascaded` (`cascaded-xchacha20-aes256-gcm-siv`) | 512-bit combined (64 B) | 145 B | 36 B (4 B len + 32 B tags) | 512-bit combined master key split into two independent 256-bit AEAD layers (inner `AES-256-GCM-SIV` + outer `XChaCha20-Poly1305`). |
 
 > **Audit Transparency Note:** While RustCrypto's `chacha20poly1305` and `aes` crates have undergone third-party security audits, the RustCrypto `aes-gcm-siv` crate, the `blahaj` Shamir crate, and Ombracrux itself have not undergone independent third-party cryptographic audits. See [SECURITY.md](SECURITY.md) for the full audit boundary and binary wire specification.
 
@@ -218,7 +224,7 @@ Pressing `Ctrl+C` during `split`, `verify`, or `restore` triggers cooperative ca
 3. **Enforce Physical and Geographic Separation:** Distribute each `.ombracrx` share to an independent storage medium and location so one fire, theft, or drive failure cannot affect multiple shares.
 4. **Store the Recovery Card Separately:** Print `<VaultName>.recovery-card.html` or store `<VaultName>.manifest.json` offline, recording where each physical share is kept. Neither file contains keys, Shamir fragments, or source paths.
 5. **Run Periodic Dry-Run Audits:** Every 6 to 12 months, gather at least $T$ shares and run **Verify Shares** (GUI) or `ombracrux-cli verify` (CLI) to detect silent media bit-rot without unpacking plaintext to disk.
-6. **Provide Extra Shares During Recovery When Available:** If you have 4 shares for a `3-of-5` vault, pass all 4 so automatic payload failover can skip a share with bad sectors.
+6. **Provide Extra Shares With Intact Headers During Recovery:** If you have 4 intact-header shares for a `3-of-5` vault, pass all 4 so automatic payload failover can skip a share with damaged payload sectors. Because initial key reconstruction authenticates every supplied header first, a share with a corrupted header or Shamir fragment must be omitted before payload failover runs.
 7. **Run Hygiene After Unexpected Power Loss:** If a system crash or hard power cut interrupts an operation, run **Hygiene** (GUI) or `ombracrux-cli clean --dry-run` followed by `clean` on the target directory.
 
 ### Practices to Avoid (Don'ts)
@@ -249,6 +255,21 @@ While sharing the conceptual workflow of threshold secret recovery, Ombracrux us
 
 > **Operational Summary:** Successful recovery always requires **at least $T$ compatible shares with valid headers** AND **at least one intact encrypted payload stream** among the selected shares. Ombracrux is built for trusted local endpoints and has not undergone an independent third-party cryptographic audit.
 
+### At-a-Glance Threat Model Matrix
+
+| Threat / Scenario | Status | How Ombracrux Handles It |
+| :--- | :---: | :--- |
+| **Stolen USB drive, single cloud breach, or rogue custodian ($< T$ shares)** | **Protected** | Shamir threshold splitting prevents master key reconstruction and payload decryption from fewer than $T$ valid shares. |
+| **Forgotten password or single lost keyfile** | **Protected** | Passwordless design removes memorization risk; any $T$ surviving shares recover the vault without a passphrase. |
+| **Silent bit-rot, bad sectors, or lost drives (up to $N - T$)** | **Protected** | Full encrypted payload replication enables in-RAM `verify` audits and automatic payload failover across shares with valid headers. |
+| **Share tampering, cross-vault splicing, truncation, or format downgrade** | **Protected** | Constant-time `HMAC-SHA256` header checks, 41-byte chunk AAD, authenticated EOF closure records, and strict rejection of legacy headers. |
+| **Unencrypted temp TAR written during encryption** | **Protected** | `split` streams through a bounded in-memory channel with zeroized plaintext buffers; no plaintext `.tar` file touches disk. |
+| **Malicious archive path traversal or symlink injection on restore** | **Protected** | Unified `TarPolicyValidator` blocks `..`, absolute paths, symlinks, hard links, device nodes, and duplicate normalized paths. |
+| **Compromised host OS, keyloggers, rootkits, or live RAM scrapers** | **Out of Scope** | Assumes a trusted local OS during execution; user-space zeroization cannot clear kernel buffers, CPU caches, or unencrypted swap. |
+| **Hiding share metadata (bundle ID, threshold, approximate archive size)** | **Out of Scope** | Share headers and total encrypted file size are observable to anyone holding a share file. |
+| **Physical flash / SSD wear-leveling recovery after deletion** | **Out of Scope** | Temp cleanup and Hygiene use standard OS unlinking, which does not ensure physical flash block erasure. |
+| **Losing more than $N - T$ shares (or losing every intact payload copy)** | **Out of Scope** | No backdoors or escrow keys exist; loss below threshold is permanently unrecoverable. |
+
 ### 1. Single-Point Physical Seizure or Device Theft
 * **Threat:** An adversary steals one backup drive or compromises fewer than $T$ share files.
 * **Mitigation:** Shamir's Secret Sharing over $GF(2^8)$ provides information-theoretic secrecy for the key fragments alone when fewer than $T$ fragments are known. Because each `.ombracrx` file also contains the encrypted payload and an `HMAC-SHA256` header tag, confidentiality and integrity of the complete file rely on the computational security of the selected AEAD cipher suite, `HKDF-SHA256`, and `HMAC-SHA256`.
@@ -267,7 +288,7 @@ While sharing the conceptual workflow of threshold secret recovery, Ombracrux us
 
 ### 5. Symmetric Key Margin & Quantum-Computing Considerations
 * **Threat:** Harvest-now, decrypt-later capture of long-term cold archives.
-* **Mitigation:** Ombracrux avoids classical public-key cryptography (RSA, ECDH) in its encryption workflow, using Shamir threshold splitting paired with 256-bit symmetric AEAD (roughly 128-bit theoretical security margin against generic Grover key search) or 512-bit cascaded dual-layer AEAD. *Ombracrux has not been formally validated or independently audited for post-quantum security.*
+* **Mitigation:** Ombracrux avoids classical public-key cryptography (RSA, ECDH) in its encryption workflow, using Shamir threshold splitting paired with 256-bit symmetric AEAD (roughly 128-bit theoretical security margin against generic Grover key search) or a 512-bit combined master key across two independent 256-bit AEAD layers. *Ombracrux has not been formally validated or independently audited for post-quantum security.*
 
 ---
 

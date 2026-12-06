@@ -2,10 +2,18 @@
 
 ## Supported Versions
 
-Ombracrux is under active R&D. Security fixes are applied to the `main` branch and shipped in the latest tagged release.
+Security fixes are developed on `main` and shipped in the latest tagged stable release.
 
-* **Supported Wire Format:** Current multi-cipher authenticated wire format (shared across Desktop GUI and `ombracrux-cli`).
-* **Unsupported Wire Formats:** Older legacy headers are explicitly rejected with an unsupported version error. No silent downgrade path exists.
+| Channel | Tag / Branch | Intended Use | Security Fixes |
+| :--- | :--- | :--- | :---: |
+| **Latest Stable** | `vX.Y.Z` / `cli-vX.Y.Z` (e.g., `v0.4.3`) | Production local backups and cold storage | Yes |
+| **Pre-Release / Testing** | `*-beta*`, `*-rc*`, or `main` | Testing upcoming features and hardening on sample data | Active development |
+| **Older Stable Releases** | Prior stable tags (e.g., `v0.4.x`) | Upgrade to latest stable to receive fixes | Not backported |
+
+* **Supported Wire Format:** Wire format revision 5 (multi-cipher authenticated format shared across Desktop GUI and `ombracrux-cli`).
+* **Unsupported Wire Formats:** Older legacy headers (revisions 1 through 4) are explicitly rejected with an unsupported version error. No silent downgrade path exists.
+
+> **App Version vs. Wire Format Revision:** The Ombracrux application version (`0.4.x`) and the `.ombracrx` binary wire format revision (`5`) are versioned independently. Revisions 1 through 4 were internal pre-release R&D iterations prior to locking multi-cipher AEAD framing, `HMAC-SHA256` header authentication, and authenticated EOF closure records in revision 5.
 
 ---
 
@@ -90,7 +98,8 @@ Every AEAD operation binds the exact chunk position, vault identity, cipher suit
 | `32..40` | 8 | `total_plaintext_len` | `0` on data chunks; exact cumulative plaintext bytes (`u64` BE) on EOF record |
 | `40` | 1 | `is_final` | `0` on data chunks; `1` on EOF closure record |
 
-#### Cascaded Suite Composition (`512-bit`)
+#### Cascaded Suite Composition (`512-bit` Combined Master Key)
+* A 64-byte combined master key supplies two independent 256-bit AEAD keys (this provides dual-cipher defense-in-depth rather than 512-bit effective security).
 * Master key bytes `0..32` key the **inner** `AES-256-GCM-SIV` cipher (`layer_id = 0x01`).
 * Master key bytes `32..64` key the **outer** `XChaCha20-Poly1305` cipher (`layer_id = 0x02`).
 * On encryption, plaintext is sealed with the inner cipher (producing `plaintext_len + 16` bytes), and that inner ciphertext is sealed with the outer cipher (producing `plaintext_len + 32` bytes).
@@ -147,7 +156,7 @@ Ombracrux strives for complete transparency about what has and has not been inde
   * **Full sync confirmed:** No warning or note is emitted.
   * **Platform/filesystem limitation (`Unsupported` or `Skipped`):** For example, directory `fsync` on Windows (`Unsupported`), Unix filesystems returning `InvalidInput`/`Unsupported`, or Windows read-only extracted files that cannot be reopened for `FlushFileBuffers` without modifying ACLs (`Skipped`). Publication succeeds and surfaces an informational durability `Note:` detailing the limitation.
   * **Actual post-publish I/O sync failure:** Across `split`, `restore`, and `manifest`, if parent-directory `sync_directory()` encounters an I/O error *after* outputs have already been published, Ombracrux returns the published paths alongside a durability `Warning:` rather than falsely reporting failed publication or deleting published outputs.
-* **Classified Failover:** `RestoreError` distinguishes payload/archive corruption (`PayloadOrArchive`) from destination filesystem failures (`Destination`, such as read-only permissions or full disk) and user cancellation (`Cancelled`). Failover retries the next share only on payload/archive errors; destination errors and cancellations abort immediately and remove the staging directory.
+* **Classified Failover:** `RestoreError` distinguishes payload/archive corruption (`PayloadOrArchive`) from destination filesystem failures (`Destination`, such as read-only permissions or full disk) and user cancellation (`Cancelled`). Failover retries the next share only on payload/archive errors after all supplied share headers have passed initial key reconstruction and `HMAC-SHA256` authentication; destination errors, header authentication failures, and cancellations abort immediately and remove any staging directory.
 
 ### 3. Cooperative Cancellation, Window-Close Guard & Cross-Process Workspace Hygiene (`hygiene.rs`, `src-tauri/src/state.rs`, `src-tauri/src/lib.rs`)
 * **GUI Operation State & Window-Close Guard:** An RAII `OperationControl` / `OperationLease` lock (`src-tauri/src/state.rs`) prevents concurrent GUI jobs and eliminates cancel-vs-start races when the user clicks **Cancel**. `src-tauri/src/lib.rs` also intercepts `WindowEvent::CloseRequested`: if an operation is running, closing the window signals cooperative cancellation and waits up to 5 seconds for the operation to become idle and clean up temporary files before destroying the window.
