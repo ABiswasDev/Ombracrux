@@ -1,6 +1,6 @@
 # Ombracrux CLI Quickstart Guide
 
-`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, multi-cipher binary wire format, unified TAR policy, filesystem guards, durability syncing, and cross-process Workspace Hygiene logic as the Ombracrux desktop application.
+`ombracrux-cli` is the headless command-line interface for the **Ombracrux** passwordless Shamir threshold archive engine. It shares the exact same `ombracrux-core` cryptographic engine, multi-cipher binary wire format, unified TAR policy, filesystem guards, shared output transactions, durability syncing, and cross-process Workspace Hygiene logic as the Ombracrux desktop application.
 
 Shares created with `ombracrux-cli` are 100% binary-compatible with the Ombracrux Desktop GUI, and vice versa.
 
@@ -15,8 +15,8 @@ Before putting Ombracrux into cold-storage workflows, understand how the engine 
   * Losing more than **$N - T$ shares** makes the vault **mathematically and permanently unrecoverable**.
 * **Full Payload Replication ($N \times$ Storage):** Each `.ombracrx` share contains its own authenticated header, its unique Shamir key fragment, and a complete AEAD-encrypted copy of the archive payload. Creating $N$ shares requires roughly **$N \times \text{source folder size}$** of free disk space in the output directory. This design enables **automatic payload failover** during restoration if one or more share files suffer bit rot or media corruption.
 * **No Compression & Streaming Memory Behavior:** Source directories are streamed as uncompressed TAR archives directly through a bounded in-memory channel with zeroized plaintext buffers (no plaintext `.tar` file is ever written to disk). Expect encrypted share sizes to be slightly larger than the raw folder size due to TAR headers and per-chunk AEAD framing. *(Payload buffers and durability sync batches are bounded, while TAR path-validation bookkeeping scales with the number of archived files and folders.)*
-* **Strict Symlink, Special File & Mutation Checks:** Source directories cannot contain symbolic links, Windows NTFS junctions/reparse points, FIFOs, sockets, or device files. Source files are verified on open (TOCTOU checks) and checked before and after reading (size, timestamps, and handle-backed identity on Unix and Windows) to catch mid-read truncation, extension, modification, or atomic replacement. Close programs writing to the source folder before splitting. Any root-level internal `.ombracrux-hygiene.lock` file from a prior Ombracrux run is automatically excluded from scans and archives (nested user files with the same name are preserved).
-* **No Overwriting:** `split` and `manifest` refuse to overwrite any existing `.ombracrx`, `.manifest.json`, or `.recovery-card.html` files. `restore` always unpacks into a brand-new `Ombracrux-Restored-<32-hex>` folder inside `--output` using atomic no-clobber publication where supported by the filesystem.
+* **Strict Symlink, Portability, Special File & Mutation Checks:** Source directories cannot contain symbolic links, Windows NTFS junctions/reparse points, FIFOs, sockets, or device files. Ombracrux also enforces cross-platform portable archive paths during preflight, verify, and restore—rejecting Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), invalid Windows filename characters (`<`, `>`, `:`, `"`, `\`, `|`, `?`, `*`), control characters, and path segments ending in spaces or dots, even when the archive is created on Linux. Source files are verified on open (TOCTOU checks) and checked before and after reading (size, timestamps, and handle-backed identity on Unix and Windows; falling back to metadata comparison on Windows virtual/network filesystems that do not expose stable file indices) to catch mid-read truncation, extension, modification, or atomic replacement. Close programs writing to the source folder before splitting. Any root-level internal `.ombracrux-hygiene.lock` file from a prior Ombracrux run is automatically excluded from scans and archives (nested user files with the same name are preserved).
+* **No Overwriting & Checked-Rename Fallback:** `split` and `manifest` refuse to overwrite any existing `.ombracrx`, `.manifest.json`, or `.recovery-card.html` files. `restore` always unpacks into a brand-new `Ombracrux-Restored-<32-hex>` folder inside `--output` using kernel-atomic no-clobber publication where supported. On filesystems that do not support atomic no-replace publication (such as FAT32, exFAT, or FUSE), Ombracrux uses a checked-rename fallback that checks the destination before renaming but does not provide the same atomic no-clobber guarantee against a concurrent writer; `ombracrux-cli` reports when this fallback is used.
 * **Current Wire Format Only:** Older legacy share formats are explicitly rejected to prevent silent downgrade.
 * **Host Trust Boundary:** Ombracrux protects archives at rest across separated storage locations. It does **not** protect against malware or root-level adversaries on the host machine running `split` or `restore`, OS swap/hibernation paging, or physical flash/SSD wear-leveling retaining unlinked temporary blocks.
 
@@ -93,7 +93,7 @@ ombracrux-cli split \
 ```
 
 **Options:**
-* `-i, --input <DIR>`: Existing source directory (cannot be a symlink or contain symlinks).
+* `-i, --input <DIR>`: Existing source directory (cannot be a symlink or contain symlinks or non-portable Windows filenames).
 * `-o, --output <DIR>`: Existing destination directory **outside** the source directory tree.
 * `-n, --name <NAME>`: Filename prefix (default: `Ombracrux_Vault`). Allowed characters: ASCII letters, digits, `_`, `-`.
 * `-t, --threshold <T>`: Minimum shares needed to recover ($1 \le T \le N$). Avoid $T=1$ unless you want pure redundancy with zero threshold confidentiality.
@@ -106,7 +106,7 @@ ombracrux-cli split \
 * *(with `--manifest`)* `<name>.manifest.json` and `<name>.recovery-card.html`
 
 **Durability, Locking & Cancellation:**
-`split` holds a shared directory lock (`.ombracrux-hygiene.lock`) on `--output` for the entire operation so concurrent `clean` runs cannot disturb active temporary files. Shares are written to hidden `.ombracrux-*.partial` files, flushed and `sync_all()`'d to disk, and published individually via `persist_noclobber` (rolling back previously published shares where possible on a handled commit failure; multi-share publication is not a single atomic filesystem transaction), followed by parent directory metadata syncing. If parent-directory sync is unsupported by the platform/filesystem (for example, on Windows), `ombracrux-cli` prints an informational durability `Note:` to `stderr`; actual sync I/O errors print a `Warning:` while preserving published shares. Pressing `Ctrl+C` triggers cooperative cancellation, deletes all `.partial` files, rolls back any uncommitted state, and exits with code `130`.
+`split` holds a shared directory lock (`.ombracrux-hygiene.lock`) on `--output` for the entire operation (automatically unlinked when the last holder exits) so concurrent `clean` runs cannot disturb active temporary files. Shares are written via the shared `ShareOutputTransaction` to hidden `.ombracrux-*.partial` files, flushed and `sync_all()`'d to disk, and published individually via `persist_noclobber` (rolling back previously published shares where possible on a handled commit failure; multi-share publication is not a single atomic filesystem transaction), followed by parent directory metadata syncing. If parent-directory sync is unsupported by the platform/filesystem (for example, on Windows), `ombracrux-cli` prints an informational durability `Note:` to `stderr`; actual sync I/O errors print a `Warning:` while preserving published shares. Pressing `Ctrl+C` triggers cooperative cancellation, deletes all `.partial` files, rolls back any uncommitted state, and exits with code `130`.
 
 ---
 
@@ -130,7 +130,7 @@ ombracrux-cli inspect --json /path/to/shares/*.ombracrx
 
 ### 4.3 `verify` - In-Memory Dry-Run Cryptographic Audit (Zero Disk Writes)
 
-Reconstructs the master key in memory, verifies every share's HMAC-SHA256 header tag, decrypts **every provided share's full payload stream in RAM**, enforces the shared `TarPolicyValidator` (rejecting path traversal, duplicate normalized paths, symlinks, or special TAR entries), and verifies the authenticated EOF record without writing a single byte of plaintext to disk.
+Reconstructs the master key in memory, verifies every share's HMAC-SHA256 header tag, decrypts **every provided share's full payload stream in RAM**, enforces the shared `TarPolicyValidator` (rejecting path traversal, duplicate normalized paths, non-portable Windows filenames, symlinks, or special TAR entries), and verifies the authenticated EOF record without writing a single byte of plaintext to disk.
 
 ```bash
 ombracrux-cli verify \
@@ -160,13 +160,13 @@ ombracrux-cli restore \
 **Automatic Payload Failover & Durability Behavior:**
 * If Share #1's header is valid (contributing to key reconstruction) but its encrypted payload is damaged or truncated, `ombracrux-cli` deletes the partial `.tmp` staging directory and automatically retries unpacking from Share #2 (and so on across all provided shares).
 * If restoration fails due to a **destination error** (permission denied, disk full, read-only filesystem) or `Ctrl+C` cancellation, `ombracrux-cli` removes the staging directory and aborts immediately without pointless retries.
-* When publication succeeds, `ombracrux-cli` prints the restored folder path and reports any unconfirmed durability explicitly on `stderr` (`Note:` if the platform/filesystem marked directory or read-only file sync unsupported/skipped, or `Warning:` if a sync I/O error occurred) rather than reporting a failed recovery.
+* When publication succeeds, `ombracrux-cli` prints the restored folder path and reports any unconfirmed durability or checked-rename fallback explicitly on `stderr` (`Note:` if the platform/filesystem marked directory or read-only file sync unsupported/skipped or used the checked-rename fallback, or `Warning:` if a sync I/O error occurred) rather than reporting a failed recovery.
 
 ---
 
 ### 4.5 `manifest` - Generate Recovery Manifest & Printable Card Later
 
-If you ran `split` without `--manifest`, you can generate the SHA-256 manifest and printable HTML recovery card afterward from the completed shares. `manifest` acquires a shared directory Hygiene lock (`.ombracrux-hygiene.lock`) on `--output`, writes to synced `.ombracrux-meta-*.partial` staging files, publishes via no-clobber hard-link (or atomic no-clobber rename fallback on filesystems without hard-link support), and reports parent directory durability on `stderr`.
+If you ran `split` without `--manifest`, you can generate the SHA-256 manifest and printable HTML recovery card afterward from the completed shares. `manifest` acquires a shared directory Hygiene lock (`.ombracrux-hygiene.lock`) on `--output`, writes to synced `.ombracrux-meta-*.partial` staging files, publishes via no-clobber hard-link (falling back to `publish_noclobber` on filesystems without hard-link support, reporting if `CheckedRenameFallback` is used), and reports parent directory durability on `stderr`.
 
 ```bash
 ombracrux-cli manifest \
@@ -177,15 +177,15 @@ ombracrux-cli manifest \
 
 ---
 
-### 4.6 `clean` - Cross-Process Workspace Hygiene for Crash Artifacts
+### 4.6 `clean` - Cross-Process Workspace Hygiene for Crash Artifacts & Stale Lock Files
 
-If a system loses power or is forcefully terminated (`SIGKILL`) mid-operation, hidden temporary files (`.ombracrux-*.partial` or `.ombracrx-restore-*.tmp`) may remain on disk. `clean` acquires a non-blocking exclusive lock on `.ombracrux-hygiene.lock`, skips the directory if any GUI or CLI Ombracrux operation is actively running there, and otherwise removes **only** those exact Ombracrux temporary patterns while skipping symlinks and never touching completed `.ombracrx` shares, manifests, or user files.
+If a system loses power or is forcefully terminated (`SIGKILL`) mid-operation, hidden temporary files (`.ombracrux-*.partial`), restore staging folders (`.ombracrx-restore-*.tmp`), or a stale `.ombracrux-hygiene.lock` file may remain on disk. `clean` acquires a non-blocking exclusive lock on `.ombracrux-hygiene.lock`, skips the directory if any GUI or CLI Ombracrux operation is actively running there, and otherwise re-enumerates and removes **only** those verified Ombracrux temporary patterns (removing a stale `.ombracrux-hygiene.lock` only after safely releasing its exclusive guard) while skipping symlinks and never touching completed `.ombracrx` shares, manifests, or user files.
 
 ```bash
-# Preview orphaned artifacts without deleting anything
+# Preview orphaned artifacts and stale lock files without deleting anything
 ombracrux-cli clean --dir /path/to/output_or_usb --dry-run
 
-# Remove orphaned temporary artifacts
+# Remove orphaned temporary artifacts and stale lock files
 ombracrux-cli clean --dir /path/to/output_or_usb
 ```
 
@@ -251,6 +251,7 @@ Empty output from `diff -rq` confirms 100% bit-for-bit identical recovery.
 | Common Error | Cause | Resolution |
 | :--- | :--- | :--- |
 | `Symlinks are not currently supported in source directories` | Source tree contains a symlink or Windows NTFS junction. | Remove or replace the symlink with a regular file/directory before splitting. |
+| `Windows reserved device name` / invalid filename character / trailing space or dot | A file or folder inside `--input` uses a name that cannot be restored safely on Windows (e.g., `CON.txt`, `a:b`, or trailing `.`). | Rename the offending file or folder to a cross-platform portable name before splitting. |
 | `Source file modified during archiving` | A file inside `--input` changed size, timestamps, or identity while being read. | Close apps writing to `--input` and re-run `split`. |
 | `Unsafe output location: choose a directory outside the source directory tree` | `--output` is equal to or inside `--input`. | Point `--output` to a sibling or separate directory. |
 | `Output already exists. Nothing was overwritten` | Target `.ombracrx` or manifest file already exists. | Choose a new `--name` or an empty `--output` directory. |

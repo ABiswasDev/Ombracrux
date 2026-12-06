@@ -38,15 +38,15 @@ Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracru
 
 * **Multi-Cipher Wire Format:** Choose between `XChaCha20-Poly1305` (256-bit default), `AES-256-GCM-SIV` (256-bit RFC 8452 nonce-misuse-resistant AEAD), or `XChaCha20-Poly1305 (AES-256-GCM-SIV)` (512-bit cascaded dual-layer AEAD).
 * **Parallel Streaming Payload Pipeline:** Source directories are packaged on the fly through a bounded in-memory TAR channel and encrypted or verified across CPU cores in ordered batches (up to 8 MiB per batch) via `rayon`, writing encrypted shares without creating an unencrypted temporary archive file on disk. Plaintext chunk buffers are zeroized on drop. *(Note: payload buffers are strictly bounded, while TAR path-validation bookkeeping and directory tracking scale with the number of filesystem entries.)*
-* **Desktop GUI & Headless CLI Parity:** Run interactive workflows in the desktop app or automate cold-storage backups, verification audits, and restores with `ombracrux-cli` (`split`, `inspect`, `verify`, `restore`, `manifest`, `clean`).
-* **Preflight Storage Estimator & Capacity Check:** Scans the source directory once to calculate exact TAR framing, per-share size, and total multi-share storage required, while checking destination drive free space and recalculating instantly in memory when you adjust share count or cipher suite.
+* **Shared Cryptographic Engine and GUI/CLI Interoperability:** Run interactive workflows in the desktop app or automate cold-storage backups, verification audits, and restores with `ombracrux-cli` (`split`, `inspect`, `verify`, `restore`, `manifest`, `clean`). Both interfaces link against `ombracrux-core` and produce 100% interchangeable v5 `.ombracrx` shares.
+* **Preflight Storage Estimator & Capacity Check:** The preflight scanner performs a single-pass directory scan to calculate TAR framing, per-share size, and total storage requirements, while checking destination drive free space. Configuration changes recalculate estimates in memory without rescanning, and the split operation performs a fresh validation scan before archiving.
 * **Authenticated Share Headers & Redacted Debugging:** Every share header (including cipher suite, bundle ID, threshold parameters, share index, nonce prefix, and `blahaj` Shamir key fragment) is authenticated via `HMAC-SHA256` using a subkey derived through `HKDF-SHA256`. `ShareHeader`'s `Debug` formatter redacts raw Shamir bytes so fragments cannot leak into logs.
 * **Chunk-Indexed AEAD & Truncation Defense:** Payload streams are encrypted in 1 MiB frames bound to deterministic chunk nonces, a 41-byte Associated Data (AAD) structure, and a mandatory authenticated final closure record. Truncated streams and trailing bytes are rejected.
-* **Unified TAR Policy & Source Mutation Checks:** Both `verify` and `restore` share a single `TarPolicyValidator` that enforces regular files and directories only, rejects traversal/absolute paths and duplicate normalized entries, and blocks symlinks or special nodes. During `split`, source files are verified before and after reading using size, timestamps, and handle-backed file identity (`dev`/`ino` on Unix; volume serial and 64-bit file index via `same-file` with metadata fallback on Windows) to detect concurrent mutation or replacement mid-archive.
+* **Unified TAR Policy, Cross-Platform Path Portability & Source Mutation Checks:** Both `verify` and `restore` share a single `TarPolicyValidator` that enforces regular files and directories only, rejects traversal/absolute paths and duplicate normalized entries, and blocks symlinks or special nodes. Ombracrux enforces cross-platform portable archive paths during preflight and restoration, rejecting Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), invalid Windows filename characters (`<`, `>`, `:`, `"`, `\`, `|`, `?`, `*`), control characters, and path segments ending in spaces or dots, even when the archive is created on Linux. *(Note: normalized-path duplicate tracking is currently case-sensitive; filenames differing only by case can still collide on case-insensitive filesystems.)* During `split`, source files are verified before and after reading using size, timestamps, and handle-backed file identity (`dev`/`ino` on Unix; volume serial and 64-bit file index via `same-file` with metadata fallback on Windows) to detect concurrent mutation or replacement mid-archive.
 * **Recovery Manifest & Printable HTML Card:** Optionally exports `<VaultName>.manifest.json` and a printable `<VaultName>.recovery-card.html` sheet containing share filenames, byte sizes, `SHA-256` checksums, and threshold metadata while omitting secret keys, Shamir fragments, and source paths.
 * **Share Set Inspection & Zero-Write Dry-Run Verification:** Inspects selected shares for bundle compatibility and threshold readiness, and verifies every encrypted chunk and TAR entry completely in RAM (`Verify Shares` / `ombracrux-cli verify`) without writing unpacked files to disk.
-* **Power-Loss Durability, Failover & No-Clobber Publication:** Share creation writes to hidden `.ombracrux-*.partial` files, flushes to disk (`sync_all`), and publishes each share atomically without overwriting existing outputs via `persist_noclobber` (rolling back previously published shares where possible on a handled commit failure; multi-share publication is not a single atomic filesystem transaction). Restoration unpacks into a private `.ombracrx-restore-*.tmp` directory (`0700` on Unix), syncs restored files in bounded parallel batches plus bottom-up directory `fsync`, publishes via kernel-atomic no-clobber rename (`publish_noclobber`, falling back to a rechecked rename only on filesystems lacking atomic no-replace flags), and automatically fails over to another selected share if an earlier share's payload stream is damaged. Explicit durability reporting distinguishes full synchronization (no notice), platform/filesystem-unsupported or skipped syncs (`Note:`), and actual post-publish sync I/O failures (`Warning:`).
-* **Cooperative Cancellation & Cross-Process Hygiene Locking:** Stop long operations mid-flight via the GUI **Cancel** button or `Ctrl+C` in the CLI to trigger immediate temporary file cleanup. Active `split`, `restore`, and `manifest` operations hold a shared directory coordination lock (`.ombracrux-hygiene.lock`) so concurrent **Hygiene** (`ombracrux-cli clean`) runs skip busy directories and only remove genuinely orphaned `.partial` or `.tmp` crash artifacts. Root-level `.ombracrux-hygiene.lock` files are automatically excluded if you later archive a directory that previously hosted Ombracrux outputs.
+* **Staged Publication, Durability Reporting, Failover & No-Clobber Protection:** Share creation uses the shared `ShareOutputTransaction` (`transaction.rs`) to write hidden `.ombracrux-*.partial` files, request OS/filesystem flushes (`sync_all`), and publish each share atomically without overwriting existing outputs via `persist_noclobber` (rolling back previously published shares where possible on a handled commit failure; multi-share publication is not a single atomic filesystem transaction). Restoration unpacks into a private `.ombracrx-restore-*.tmp` directory (`0700` on Unix), syncs restored files in bounded parallel batches plus bottom-up directory `fsync`, publishes via `publish_noclobber`, and automatically fails over to another selected share if an earlier share's payload stream is damaged. On filesystems that do not support atomic no-replace publication (such as FAT32, exFAT, or FUSE mounts), Ombracrux uses a checked-rename fallback (`CheckedRenameFallback`); this fallback checks the destination before renaming but does not provide the same atomic no-clobber guarantee against a concurrent writer, and the application reports when this fallback is used. Explicit durability reporting distinguishes full synchronization (no notice), platform/filesystem-unsupported or skipped syncs (`Note:`), and actual post-publish sync I/O failures (`Warning:`).
+* **Cooperative Cancellation, Window-Close Guard & Cross-Process Hygiene Locking:** Stop long operations mid-flight via the GUI **Cancel** button, closing the GUI window (which requests cooperative cancellation and waits briefly for cleanup before closing), or `Ctrl+C` in the CLI to trigger immediate temporary file cleanup. Active `split`, `restore`, and `manifest` operations hold a shared directory coordination lock (`.ombracrux-hygiene.lock`) that is automatically unlinked when the final holder exits. Concurrent **Hygiene** (`ombracrux-cli clean`) runs skip busy directories and only remove genuinely orphaned `.partial` files, `.tmp` staging folders, and stale `.ombracrux-hygiene.lock` files (removing a stale lock only after acquiring and safely releasing its exclusive guard). Root-level `.ombracrux-hygiene.lock` files are automatically excluded if you later archive a directory that previously hosted Ombracrux outputs.
 * **Offline Execution:** Contains no telemetry, analytics, or application-initiated network requests.
 
 ---
@@ -118,11 +118,11 @@ For full step-by-step walkthroughs, operational checklists, and troubleshooting,
 
 ### Quick Desktop GUI Workflow
 
-1. **Split Tab:** Select a source folder (symlinks and junctions are rejected), choose an output folder outside the source tree, confirm the Preflight storage banner, pick a vault name, cipher suite, and $(T, N)$ parameters, then click **Create Secure Shares**. Click **Cancel** at any time to abort safely and clean temporary `.partial` files.
+1. **Split Tab:** Select a source folder (symlinks, junctions, and non-portable Windows filenames are rejected), choose an output folder outside the source tree, confirm the Preflight storage banner, pick a vault name, cipher suite, and $(T, N)$ parameters, then click **Create Secure Shares**. Click **Cancel** at any time to abort safely and clean temporary `.partial` files.
 2. **Restore Tab:** Select at least $T$ `.ombracrx` shares from the same bundle to inspect compatibility and cipher metadata.
    * Click **Verify Shares (Dry Run)** to authenticate all selected shares in RAM with zero disk writes.
    * Select a destination folder and click **Recover & Unpack** to restore into a unique `Ombracrux-Restored-<hex>` folder with automatic payload failover if an earlier share is damaged.
-3. **Hygiene Modal:** Click **Hygiene** in the top bar to scan an output or recovery folder for orphaned `.ombracrux-*.partial` files or `.ombracrx-restore-*.tmp` staging folders left behind after a power loss or crash, and clean them safely. Directories with an active Ombracrux operation are automatically skipped.
+3. **Hygiene Modal:** Click **Hygiene** in the top bar to scan an output or recovery folder for orphaned `.ombracrux-*.partial` files, `.ombracrx-restore-*.tmp` staging folders, or stale `.ombracrux-hygiene.lock` files left behind after a power loss or crash, and clean them safely. Directories with an active Ombracrux operation are automatically skipped, and stale lock files are removed only after Hygiene safely acquires and releases its exclusive lock.
 
 ---
 
@@ -164,7 +164,7 @@ ombracrux-cli manifest \
   --name Archive2026 \
   /mnt/usb_staging/Archive2026.part*.ombracrx
 
-# 6. Scan or clean orphaned crash artifacts (.partial / .tmp)
+# 6. Scan or clean orphaned crash artifacts (.partial, .tmp, and stale .ombracrux-hygiene.lock)
 ombracrux-cli clean --dir /mnt/usb_staging --dry-run
 ombracrux-cli clean --dir /mnt/usb_staging
 ```
@@ -202,9 +202,10 @@ Ombracrux is an independent implementation in **Rust** and **Tauri** inspired by
 
 While sharing the conceptual workflow of threshold secret recovery, Ombracrux uses its own modular Cargo workspace (`ombracrux-core`, `apps/cli`, and `src-tauri`) and adds:
 
-1. **Unified Filesystem, TAR Policy & Hygiene Guards (`fs_guard.rs`, `tar_policy.rs`, `hygiene.rs`):** Shared symlink/reparse-point rejection, Unix `O_NOFOLLOW` + `dev`/`ino` and Windows `FILE_FLAG_OPEN_REPARSE_POINT` + handle-backed identity verification, atomic no-clobber publication (`publish_noclobber`), explicit `SyncStatus`/`DurabilityReport` batched tree durability syncing, shared TAR extraction/verification policy, and cross-process locked crash-artifact cleanup (`.ombracrux-hygiene.lock`).
-2. **Multi-Cipher Streaming Engine (`format.rs`, `crypto.rs`, `shares.rs`, `verify.rs`, `restore.rs`):** `blahaj` zeroized Shamir splitting, per-share `HKDF-SHA256` + `HMAC-SHA256` header authentication, redacted header debugging, 41-byte chunk AAD, parallel ordered AEAD batching via `rayon`, and frozen golden test vectors locked in CI.
-3. **Full GUI & Headless CLI Parity:** Shared `ombracrux-core` backend powering both the Tauri desktop app and the standalone `ombracrux-cli` binary with cooperative cancellation, preflight estimation, recovery kit export, dry-run verification, and classified failover.
+1. **Unified Filesystem, TAR Policy & Hygiene Guards (`fs_guard/mod.rs`, `fs_guard/durability.rs`, `fs_guard/unix.rs`, `fs_guard/windows.rs`, `tar_policy.rs`, `hygiene.rs`):** Shared symlink/reparse-point rejection, Unix `O_NOFOLLOW` + `dev`/`ino` and Windows `FILE_FLAG_OPEN_REPARSE_POINT` + handle-backed identity verification, atomic no-clobber publication (`publish_noclobber`) with explicit `CheckedRenameFallback` reporting, `SyncStatus`/`DurabilityReport` batched tree durability syncing, shared TAR extraction/verification policy with cross-platform Windows path portability validation, and cross-process locked crash-artifact and stale lock-file cleanup (`.ombracrux-hygiene.lock`).
+2. **Shared Output Transaction Management (`transaction.rs`):** Both desktop and CLI workflows use the same core `ShareOutputTransaction` implementation for temporary share creation, no-clobber publication, rollback after handled commit failures, and post-publication durability reporting.
+3. **Multi-Cipher Streaming Engine (`format.rs`, `crypto.rs`, `shares.rs`, `verify.rs`, `restore.rs`):** `blahaj` zeroized Shamir splitting, per-share `HKDF-SHA256` + `HMAC-SHA256` header authentication, redacted header debugging, 41-byte chunk AAD, parallel ordered AEAD batching via `rayon`, and frozen golden test vectors locked in CI.
+4. **Shared Cryptographic Engine & GUI/CLI Interoperability:** Shared `ombracrux-core` backend powering both the Tauri desktop app (`src-tauri` + modular React components) and the standalone `ombracrux-cli` binary with cooperative cancellation, preflight estimation, recovery kit export, dry-run verification, and classified failover.
 
 ---
 
@@ -237,10 +238,10 @@ While sharing the conceptual workflow of threshold secret recovery, Ombracrux us
 ## Security Scope & Operational Boundaries
 
 * **Audit Status & Cryptographic Dependencies:** Ombracrux has not undergone an independent third-party security audit. While `chacha20poly1305` and `aes` have received third-party audits, `aes-gcm-siv` and `blahaj` have not. Full details are documented in [SECURITY.md](SECURITY.md).
-* **Trusted Source Directory & Non-Snapshot Archiving:** Symlinks, shortcuts, NTFS reparse points/junctions, and special files are rejected, and Ombracrux checks file/directory identity on open plus pre/post-read size, timestamp, and handle-backed identity checks during archiving (falling back to metadata checks on Windows virtual/network filesystems that do not expose stable file indices). However, Ombracrux is not a filesystem snapshot engine and assumes the source directory is not being concurrently mutated by untrusted local processes during an active split.
+* **Trusted Source Directory, Portable Paths & Non-Snapshot Archiving:** Symlinks, shortcuts, NTFS reparse points/junctions, and special files are rejected. Ombracrux also rejects Windows-reserved device names, Windows-invalid filename characters, control characters, and segments ending in spaces or dots during preflight, verify, and restore (note that duplicate normalized-path tracking is currently case-sensitive). Ombracrux checks file/directory identity on open plus pre/post-read size, timestamp, and handle-backed identity checks during archiving (falling back to metadata checks on Windows virtual/network filesystems that do not expose stable file indices). However, Ombracrux is not a filesystem snapshot engine and assumes the source directory is not being concurrently mutated by untrusted local processes during an active split.
 * **Memory Scaling:** Streaming payload buffers and parallel durability sync batches (256 files per batch) are memory-bounded, while `TarPolicyValidator` path bookkeeping and directory-sync tracking scale linearly with the number of archived files and folders.
 * **Secret & Plaintext Memory Handling:** Master keys, `blahaj` Shamir key fragments, `HKDF-SHA256` subkeys, and streaming plaintext archive/AEAD buffers are wrapped in `zeroize::Zeroizing` on a best-effort user-space basis. This cannot guarantee erasure of copies in CPU caches, compiler temporaries, OS kernel buffers, or swap files.
-* **Staging Directory Permissions, Durability & Deletion Semantics:** Restoration unpacks into `.ombracrx-restore-*.tmp` inside the chosen output directory (`0700` on Unix; inherited parent directory ACLs on Windows), flushes restored files and staged directories before publication, publishes via `publish_noclobber`, and reports explicit `DurabilityReport` outcomes (`Note:` when the OS/filesystem marks directory or read-only file sync unsupported/skipped, `Warning:` on actual sync I/O errors). Multi-share publication commits each share atomically without overwriting existing files, but is not a single atomic filesystem transaction across all $N$ files. Cleanup on error, cancellation, or Hygiene uses standard OS file removal, which unlinks entries but does not guarantee physical block erasure on wear-leveled SSDs or flash drives.
+* **Staging Directory Permissions, Durability & Deletion Semantics:** Restoration unpacks into `.ombracrx-restore-*.tmp` inside the chosen output directory (`0700` on Unix; inherited parent directory ACLs on Windows), requests OS/filesystem flushes for restored files and staged directories before publication, publishes via `publish_noclobber` (reporting when `CheckedRenameFallback` is used), and reports explicit `DurabilityReport` outcomes (`Note:` when the OS/filesystem marks directory or read-only file sync unsupported/skipped, `Warning:` on actual sync I/O errors). Multi-share publication commits each share atomically without overwriting existing files, but is not a single atomic filesystem transaction across all $N$ files. Cleanup on error, cancellation, or Hygiene uses standard OS file removal, which unlinks entries but does not guarantee physical block erasure on wear-leveled SSDs or flash drives.
 * **Irrecoverable Loss Below Threshold:** There are no backdoors, escrow keys, or password resets. Losing more than $N - T$ shares (or losing every intact payload copy) makes recovery mathematically impossible.
 * **Compromised Host OS (Out of Scope):** Ombracrux assumes a trusted local operating system during execution and cannot defend against active malware, rootkits, or live memory scrapers.
 
@@ -293,9 +294,9 @@ npm run tauri dev
 ### 3. Running Automated Checks, Audits & Parser Fuzzing
 The workspace includes automated Rust unit, integration, golden-fixture, and CLI interop tests verified in CI across Linux, Windows, and macOS, covering:
 
-* `crates/ombracrux-core` unit tests: `blahaj` 256-bit and 512-bit Shamir splitting, header authentication, redacted `Debug` output, legacy header rejection, all 3 cipher suites, source-file mutation and handle-backed identity checks (truncation, extension, in-place modification, atomic replacement), root `.ombracrux-hygiene.lock` exclusion in `archive.rs` and `preflight.rs`, unified `TarPolicyValidator` parity across `verify` and `restore`, symlink/TOCTOU guards, atomic no-clobber publication (`publish_noclobber`), explicit `SyncStatus`/`DurabilityReport` reporting, locked Hygiene scanning/cleaning, cooperative cancellation, preflight size exactness, locked recovery manifest/HTML escaping, and dry-run stream verification.
+* `crates/ombracrux-core` unit tests: `blahaj` 256-bit and 512-bit Shamir splitting, header authentication, redacted `Debug` output, legacy header rejection, all 3 cipher suites, source-file mutation and handle-backed identity checks (truncation, extension, in-place modification, atomic replacement), mid-copy cancellation, root `.ombracrux-hygiene.lock` exclusion in `archive.rs` and `preflight.rs`, unified `TarPolicyValidator` parity and Windows filename portability checks across `verify` and `restore`, symlink/TOCTOU guards, atomic no-clobber publication (`publish_noclobber`), explicit `SyncStatus`/`DurabilityReport` reporting, shared `ShareOutputTransaction` rollback and lock protection, locked Hygiene scanning/cleaning (including stale lock-file removal), cooperative cancellation, preflight size exactness, locked recovery manifest/HTML escaping, and dry-run stream verification.
 * Golden fixture & streaming integration tests: immutable on-disk share fixtures for all 3 cipher suites plus tamper, truncation, trailing-byte, legacy-format rejection, and staging cleanup checks.
-* `src-tauri` unit tests: race-free `OperationControl` locking, handled-failure rollback, shared Hygiene lock protection during active splits, output-inside-source rejection, cancellation abort without failover, destination permission abort, and multi-share failover.
+* `src-tauri` unit tests: race-free `OperationControl` locking, window-close cancellation guard wakeup, output-inside-source rejection, cancellation abort without failover, destination permission abort, and multi-share failover.
 * `apps/cli/tests/interop_tests.rs`: full CLI `split`/`inspect`/`verify`/`restore`/`clean` flows across all 3 cipher suites, core library interop, cross-process active-operation Hygiene lock checks, golden fixture verification, and CLI failover.
 
 Run all formatting, lint, test, dependency audit, and frontend build checks from the **repository root**:
@@ -336,70 +337,104 @@ npm run tauri build
 ```plaintext
 Ombracrux/
 ├── .cargo/
-│   └── audit.toml                 # Documented RustSec audit configuration
+│   └── audit.toml                     # Documented RustSec audit configuration
 ├── .github/
-│   ├── dependabot.yml             # Grouped lockfile-safe weekly dependency updates
+│   ├── dependabot.yml                 # Grouped lockfile-safe weekly dependency updates
 │   └── workflows/
-│       ├── ci.yml                 # 3-OS workspace CI + npm audit + cargo audit (--deny unsound)
-│       ├── fuzz.yml               # Scheduled & manual seeded nightly libFuzzer parser workflow
-│       ├── release.yml            # SHA-pinned Desktop GUI builds, SHA-256 & SLSA attestations
-│       └── release-cli.yml        # SHA-pinned Headless CLI builds, SHA-256 & SLSA attestations
-├── Cargo.toml                     # Root Cargo workspace manifest and release/crypto profiles
-├── Cargo.lock                     # Unified workspace lockfile
-├── LICENSE                        # PolyForm Noncommercial License 1.0.0 terms
-├── README.md                      # Project documentation, SOP, and architecture overview
-├── SECURITY.md                    # Security policy, wire specification, and audit boundaries
+│       ├── ci.yml                     # 3-OS workspace CI + npm audit + cargo audit (--deny unsound)
+│       ├── fuzz.yml                   # Scheduled & manual seeded nightly libFuzzer parser workflow
+│       ├── release.yml                # SHA-pinned Desktop GUI builds, SHA-256 & SLSA attestations
+│       └── release-cli.yml            # SHA-pinned Headless CLI builds, SHA-256 & SLSA attestations
+├── .vscode/
+│   └── extensions.json                # Recommended VS Code workspace extensions
+├── Cargo.toml                         # Root Cargo workspace manifest and release/crypto profiles
+├── Cargo.lock                         # Unified workspace lockfile
+├── LICENSE                            # PolyForm Noncommercial License 1.0.0 terms
+├── README.md                          # Project documentation, SOP, and architecture overview
+├── SECURITY.md                        # Security policy, wire specification, and audit boundaries
+├── index.html                         # Vite/Tauri HTML entry document
+├── logo.png                           # Project logo asset
+├── package.json                       # Frontend scripts and dependencies
+├── package-lock.json                  # Frontend npm lockfile
+├── tsconfig.json                      # TypeScript compiler configuration
+├── tsconfig.node.json                 # TypeScript configuration for Vite build tooling
+├── vite.config.ts                     # Vite bundler configuration
 ├── docs/
-│   ├── QUICKSTART_GUI.md          # Complete Desktop GUI guide and operational SOP
-│   └── QUICKSTART_CLI.md          # Complete Headless CLI guide and scripting SOP
-├── fuzz/                          # Standalone cargo-fuzz crate (excluded from stable workspace)
+│   ├── QUICKSTART_GUI.md              # Complete Desktop GUI guide and operational SOP
+│   └── QUICKSTART_CLI.md              # Complete Headless CLI guide and scripting SOP
+├── images/
+│   ├── banner.png                     # README banner artwork
+│   └── screenshot.png                 # Desktop GUI screenshot
+├── public/
+│   └── tauri.svg                      # Public static vector asset
+├── fuzz/                              # Standalone cargo-fuzz crate (excluded from stable workspace)
 │   ├── Cargo.toml
 │   ├── dictionaries/
-│   │   ├── fuzz_share_header.dict # Magic, version, Shamir length & cipher-code tokens
-│   │   ├── fuzz_payload_stream.dict # Frame-length boundary & TAR header tokens
-│   │   └── fuzz_tar_policy.dict   # POSIX/GNU/PAX TAR header & traversal tokens
+│   │   ├── fuzz_share_header.dict     # Magic, version, Shamir length & cipher-code tokens
+│   │   ├── fuzz_payload_stream.dict   # Frame-length boundary & TAR header tokens
+│   │   └── fuzz_tar_policy.dict       # POSIX/GNU/PAX TAR header & traversal tokens
 │   └── fuzz_targets/
-│       ├── fuzz_share_header.rs   # Header parser, round-trip, redaction & Shamir fuzz target
-│       ├── fuzz_payload_stream.rs # Encrypted frame & AEAD stream verifier fuzz target
-│       └── fuzz_tar_policy.rs     # TAR archive & TarPolicyValidator invariant fuzz target
+│       ├── fuzz_share_header.rs       # Header parser, round-trip, redaction & Shamir fuzz target
+│       ├── fuzz_payload_stream.rs     # Encrypted frame & AEAD stream verifier fuzz target
+│       └── fuzz_tar_policy.rs         # TAR archive & TarPolicyValidator invariant fuzz target
 ├── apps/
-│   └── cli/                       # Standalone Headless CLI (ombracrux-cli)
-│       ├── Cargo.toml
-│       ├── src/main.rs            # split, inspect, verify, restore, manifest, clean + Ctrl+C
-│       └── tests/interop_tests.rs # End-to-end CLI, core, lock, and golden interop tests
-├── crates/
-│   └── ombracrux-core/            # Shared Cryptographic & Storage Engine (ombracrux-core)
+│   └── cli/                           # Standalone Headless CLI (ombracrux-cli)
 │       ├── Cargo.toml
 │       ├── src/
-│       │   ├── lib.rs             # Core module exports
-│       │   ├── archive.rs         # Bounded TAR streaming, mutation checks & cancellation
-│       │   ├── crypto.rs          # Parallel multi-cipher AEAD streaming & 41-byte AAD framing
-│       │   ├── format.rs          # Binary share header, HMAC-SHA256 auth & redacted Debug
-│       │   ├── fs_guard.rs        # Symlink/TOCTOU, identity, publish_noclobber & DurabilityReport
-│       │   ├── hygiene.rs         # Cross-process .ombracrux-hygiene.lock & crash-artifact cleaner
-│       │   ├── manifest.rs        # Locked, synced SHA-256 recovery manifest & HTML card
-│       │   ├── preflight.rs       # Source directory scanner & byte-exact storage estimator
-│       │   ├── restore.rs         # Parallel decryption, durable staging & classified errors
-│       │   ├── shares.rs          # blahaj Shamir Secret Sharing (GF(2^8)) with zeroize
-│       │   ├── split.rs           # High-level cancellable directory split orchestrator
-│       │   ├── tar_policy.rs      # Unified TAR safety validator shared by verify & restore
-│       │   └── verify.rs          # In-memory parallel AEAD & TAR entry verifier
+│       │   ├── main.rs                # CLI argument parsing, Ctrl+C handler & command dispatch
+│       │   ├── cmd_split.rs           # split & manifest subcommand handlers
+│       │   ├── cmd_restore.rs         # inspect, verify & restore subcommand handlers
+│       │   └── cmd_clean.rs           # clean (Workspace Hygiene) subcommand handler
+│       └── tests/interop_tests.rs     # End-to-end CLI, core, lock, and golden interop tests
+├── crates/
+│   └── ombracrux-core/                # Shared Cryptographic & Storage Engine (ombracrux-core)
+│       ├── Cargo.toml
+│       ├── src/
+│       │   ├── lib.rs                 # Core module exports
+│       │   ├── archive.rs             # Bounded TAR streaming, mutation checks & cancellation
+│       │   ├── crypto.rs              # Parallel multi-cipher AEAD streaming & 41-byte AAD framing
+│       │   ├── format.rs              # Binary share header, HMAC-SHA256 auth & redacted Debug
+│       │   ├── fs_guard/              # Filesystem safety, identity, publication & durability guards
+│       │   │   ├── mod.rs             # Public filesystem guard API & PublishMethod handling
+│       │   │   ├── durability.rs      # SyncStatus, DurabilityReport & batched tree syncing
+│       │   │   ├── unix.rs            # Unix O_NOFOLLOW, dev/ino identity & renameat2/renameatx_np
+│       │   │   └── windows.rs         # Windows reparse-point flags, handle identity & MoveFileExW
+│       │   ├── hygiene.rs             # Cross-process .ombracrux-hygiene.lock & artifact/lock cleaner
+│       │   ├── manifest.rs            # Locked, synced SHA-256 recovery manifest & HTML card
+│       │   ├── preflight.rs           # Source directory scanner & byte-exact storage estimator
+│       │   ├── restore.rs             # Parallel decryption, durable staging & classified errors
+│       │   ├── shares.rs              # blahaj Shamir Secret Sharing (GF(2^8)) with zeroize
+│       │   ├── split.rs               # High-level cancellable directory split orchestrator
+│       │   ├── tar_policy.rs          # Unified TAR safety & Windows portability validator
+│       │   ├── transaction.rs         # Shared ShareOutputTransaction (stage, commit, rollback)
+│       │   └── verify.rs              # In-memory parallel AEAD & TAR entry verifier
 │       └── tests/
-│           ├── fixtures/v5/       # Frozen canonical binary fixtures (all 3 cipher suites)
-│           ├── golden_v5.rs       # Golden fixture tests & fuzz seed corpus generator
-│           └── streaming.rs       # End-to-end streaming & staging cleanup tests
-├── src/                           # Frontend Presentation Layer (React / TypeScript / Vite)
-│   ├── App.tsx                    # Two-column workspace UI, preflight, cancel, Hygiene modal
-│   ├── App.css                    # Obsidian & Spectral Emerald theme styling
-│   └── main.tsx                   # React DOM entry point
-└── src-tauri/                     # Tauri Desktop Backend (ombracrux)
-    ├── Cargo.toml                 # Tauri member crate manifest
-    ├── tauri.conf.json            # Window geometry, CSP security, and bundler config
-    ├── capabilities/default.json  # Tauri permission scopes (dialog, opener)
-    ├── icons/                     # Application bundle icons
+│           ├── fixtures/v5/           # Frozen canonical binary fixtures (all 3 cipher suites)
+│           ├── golden_v5.rs           # Golden fixture tests & fuzz seed corpus generator
+│           └── streaming.rs           # End-to-end streaming & staging cleanup tests
+├── src/                               # Frontend Presentation Layer (React / TypeScript / Vite)
+│   ├── App.tsx                        # Main workspace state, Tauri IPC wiring & layout shell
+│   ├── App.css                        # Obsidian & Spectral Emerald theme styling
+│   ├── main.tsx                       # React DOM entry point
+│   ├── types.ts                       # Shared frontend IPC types and formatting helpers
+│   ├── vite-env.d.ts                  # Vite TypeScript client types
+│   └── components/
+│       ├── SplitTab.tsx               # Split workflow inputs, preflight banner & security config
+│       ├── RestoreTab.tsx             # Share selection, inspection readout & recovery destination
+│       ├── ActionDock.tsx             # 3-stage pipeline indicator, progress bar & cancel controls
+│       └── HygieneModal.tsx           # Workspace Hygiene scanner & artifact/stale-lock cleaner UI
+└── src-tauri/                         # Tauri Desktop Backend (ombracrux)
+    ├── Cargo.toml                     # Tauri member crate manifest
+    ├── build.rs                       # Tauri build script
+    ├── tauri.conf.json                # Window geometry, CSP security, and bundler config
+    ├── capabilities/default.json      # Tauri permission scopes (dialog, opener)
+    ├── icons/                         # Application bundle icons
     └── src/
-        ├── lib.rs                 # IPC commands, OperationControl cancel, failover & commits
-        └── main.rs                # Desktop application entry point
+        ├── lib.rs                     # Tauri builder, window-close guard & IPC command registration
+        ├── main.rs                    # Desktop application entry point
+        ├── state.rs                   # OperationControl, OperationLease, close guard & progress I/O
+        ├── cmd_split.rs               # Preview, capacity check & split_action IPC commands
+        └── cmd_restore.rs             # Inspect, verify, restore & Hygiene scan/clean IPC commands
 ```
 
 ---
