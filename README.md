@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="images/banner.png" alt="Ombracrux Banner" width="800">
+  <img src="images/banner.png" alt="Ombracrux: Passwordless Shamir Threshold Folder Encryption for Windows, macOS, and Linux" width="800">
 </p>
 
-<h1 align="center">OMBRACRUX</h1>
+<h1 align="center">OMBRACRUX: Passwordless Threshold Folder Encryption (GUI + CLI)</h1>
 
 <p align="center">
-  <strong>Shamir Threshold Archive Engine (Desktop GUI + Headless CLI)</strong><br>
-  <em>Encrypt sensitive files Lord Voldemort style.</em>
+  <strong>Offline, Zero-Trust Encrypted Backups &amp; Cold Storage via Shamir's Secret Sharing</strong><br>
+  <em>Split and encrypt sensitive folders across multiple drives with no password—Lord Voldemort style.</em>
 </p>
 
 <p align="center">
@@ -16,25 +16,84 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/ABiswasDev/Ombracrux/releases/latest">Download Latest Release</a> &middot;
   <a href="docs/QUICKSTART_GUI.md">Desktop GUI Quickstart</a> &middot;
   <a href="docs/QUICKSTART_CLI.md">Headless CLI Quickstart</a> &middot;
-  <a href="SECURITY.md">Security Policy &amp; Wire Spec</a> &middot;
-  <a href="https://github.com/ABiswasDev/Ombracrux/releases">GitHub Releases</a>
+  <a href="SECURITY.md">Security Policy &amp; Wire Spec</a>
 </p>
 
 ---
 
-## Overview & Features
+## What Problem Does Ombracrux Solve?
 
-**Ombracrux** is an offline, cross-platform desktop application and standalone headless CLI built with **Rust** and **Tauri** for passwordless, threshold-based encrypted folder storage. It combines **Shamir's Secret Sharing ($T$-of-$N$)** over $GF(2^8)$ with parallel, chunk-indexed authenticated streaming encryption to split a directory into distributed cryptographic share files (`.ombracrx`).
+Standard encryption tools force a single point of failure: if you forget your password, lose your keyfile, or a single backup drive dies, your files are gone forever. If you write the password down or store everything in one cloud drive, a single breach exposes everything.
 
-To unlock and restore the original folder, a user-defined minimum number of shares (the **Threshold**, $T$) must be brought back together to reconstruct the 256-bit (or 512-bit cascaded) master encryption key. This eliminates single points of failure without relying on passwords, cloud servers, or external key-management services.
+**Ombracrux** encrypts a folder with no password and splits the recovery key across multiple encrypted backup files (called **shares**). You pick the rules, such as **3-of-5**:
 
-Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracrux-cli`) share the exact same `ombracrux-core` Rust engine and produce 100% interchangeable share files.
+* Store 5 encrypted `.ombracrx` share files in 5 different places (USB drives, external HDDs, family members, safe deposit boxes, or separate cloud accounts).
+* **Any 3 shares** unlock and restore your original folder intact.
+* **1 or 2 stolen shares** reveal nothing about your files.
+* **Up to 2 lost or corrupted drives** will not stop you from recovering everything.
+
+Available as both a **cross-platform Desktop App** (Windows, macOS, Linux) and a **standalone CLI** (`ombracrux-cli`), built on a zero-trust, local-first Rust engine with no cloud accounts or telemetry.
 
 <p align="center">
-  <img src="images/screenshot.png" alt="Ombracrux Interface" width="100%">
+  <img src="images/screenshot.png" alt="Ombracrux desktop app encrypting and splitting a folder into Shamir threshold backup shares" width="100%">
 </p>
+
+---
+
+## Real-World Use Cases
+
+| Who It Is For | Practical Scenario | Recommended Setup |
+| :--- | :--- | :--- |
+| **Family & Digital Inheritance** | Leave legal documents, deeds, medical records, or recovery codes so loved ones can unlock them together without giving any single person access today. | **2-of-3** or **3-of-5** (give shares to spouse, sibling, lawyer, and home safe) |
+| **Personal Cold-Storage Backups** | Protect tax archives, passports, family photos, and private records across separate drives without risking a forgotten passphrase years later. | **2-of-3** (home SSD + fireproof safe USB + trusted relative's house) |
+| **Crypto Seed & Key Cold Backups** | Store hardware wallet recovery files, PGP keys, or SSH backups across multiple physical locations so no single theft compromises your keys. | **3-of-5** with **512-bit Cascaded** cipher + printable recovery card |
+| **Journalists, Researchers & Legal Teams** | Archive sensitive source material or case folders locally under a zero-trust workflow where no single custodian can unilaterally decrypt the archive. | **3-of-5** or **4-of-7** across separate custodians |
+| **Sysadmins & Homelab Automation** | Script offline, passwordless server config and vault backups with automated `verify` bit-rot checks via cron or CI. | `ombracrux-cli split` + periodic `ombracrux-cli verify` |
+
+---
+
+## How to Use It in 4 Simple Steps
+
+1. **Pick a folder** you want to protect (documents, photos, keys, or project archives).
+2. **Choose your split rule**, such as **3-of-5** (5 total share files, any 3 needed to unlock).
+3. **Save each `.ombracrx` share to a separate place** (for example: USB #1 at home, USB #2 at work, USB #3 with family, plus offline drives). Keep the optional printable **Recovery Card** to remember where each share is stored.
+4. **Recover anytime without a password:** Select any 3 shares in the Ombracrux Desktop App (or pass them to `ombracrux-cli restore`) to unpack your exact original folder. Run **Verify Shares** once a year to check drive health without writing plaintext to disk.
+
+> **Looking for a Horcrux GUI alternative?** Ombracrux builds on the same Shamir threshold concept with a full cross-platform desktop interface, multi-cipher AEAD (`XChaCha20-Poly1305`, `AES-256-GCM-SIV`, and 512-bit Cascaded), dry-run RAM verification, automatic corrupted-share failover, and printable recovery cards.
+
+---
+
+## Download & Release Status
+
+Download pre-built desktop installers and standalone CLI archives (with `.sha256` checksum files and GitHub SLSA build provenance attestations) from the **[GitHub Releases Page](https://github.com/ABiswasDev/Ombracrux/releases)**:
+
+* **Desktop GUI Installers:**
+  * **Linux:** `.deb`, `.rpm`, or `.AppImage`
+  * **Windows:** `.msi` or `.exe` installer (64-bit)
+  * **macOS:** `.dmg` disk image (Apple Silicon `aarch64`)
+* **Standalone Headless CLI (`ombracrux-cli`):**
+  * **Linux (x86_64):** `.tar.gz` + `.sha256`
+  * **Windows (x86_64):** `.zip` + `.sha256`
+  * **macOS (Apple Silicon `aarch64` & Intel `x86_64`):** `.tar.gz` + `.sha256`
+
+Verify downloaded release binaries with both `.sha256` checksums and GitHub's SLSA provenance attestation:
+
+```bash
+gh attestation verify <downloaded-artifact> --repo ABiswasDev/Ombracrux
+```
+
+> **Release Note:** Active development happens on the `main` branch. If new features or hardening updates have been merged after the latest tagged release, build from `main` or wait for the next tagged release asset.
+
+---
+
+## Technical Overview & Features
+
+**Ombracrux** is an offline, cross-platform desktop application and standalone headless CLI built with **Rust** and **Tauri**. It combines **Shamir's Secret Sharing ($T$-of-$N$)** over $GF(2^8)$ with parallel, chunk-indexed authenticated streaming encryption to split a directory into distributed cryptographic share files (`.ombracrx`).
+
+Both the **Tauri Desktop GUI** (`ombracrux`) and the **Headless CLI** (`ombracrux-cli`) share the exact same `ombracrux-core` Rust engine and produce 100% interchangeable share files.
 
 * **Multi-Cipher Wire Format:** Choose between `XChaCha20-Poly1305` (256-bit default), `AES-256-GCM-SIV` (256-bit RFC 8452 nonce-misuse-resistant AEAD), or `XChaCha20-Poly1305 (AES-256-GCM-SIV)` (512-bit cascaded dual-layer AEAD).
 * **Parallel Streaming Payload Pipeline:** Source directories are packaged on the fly through a bounded in-memory TAR channel and encrypted or verified across CPU cores in ordered batches (up to 8 MiB per batch) via `rayon`, writing encrypted shares without creating an unencrypted temporary archive file on disk. Plaintext chunk buffers are zeroized on drop. *(Note: payload buffers are strictly bounded, while TAR path-validation bookkeeping and directory tracking scale with the number of filesystem entries.)*
@@ -62,29 +121,6 @@ All three cipher suites use 1 MiB (`1,048,576` byte) plaintext chunks, `HMAC-SHA
 | **Cascaded XChaCha20 + AES-256-GCM-SIV** | `cascaded` (`cascaded-xchacha20-aes256-gcm-siv`) | 512-bit (64 B) | 145 B | 36 B (4 B len + 32 B tags) | Independent 256-bit inner `AES-256-GCM-SIV` + 256-bit outer `XChaCha20-Poly1305` layers. |
 
 > **Audit Transparency Note:** While RustCrypto's `chacha20poly1305` and `aes` crates have undergone third-party security audits, the RustCrypto `aes-gcm-siv` crate, the `blahaj` Shamir crate, and Ombracrux itself have not undergone independent third-party cryptographic audits. See [SECURITY.md](SECURITY.md) for the full audit boundary and binary wire specification.
-
----
-
-## Download & Release Status
-
-Download pre-built desktop installers and standalone CLI archives (with `.sha256` checksum files and GitHub SLSA build provenance attestations) from the **[GitHub Releases Page](https://github.com/ABiswasDev/Ombracrux/releases)**:
-
-* **Desktop GUI Installers:**
-  * **Linux:** `.deb`, `.rpm`, or `.AppImage`
-  * **Windows:** `.msi` or `.exe` installer (64-bit)
-  * **macOS:** `.dmg` disk image (Apple Silicon `aarch64`)
-* **Standalone Headless CLI (`ombracrux-cli`):**
-  * **Linux (x86_64):** `.tar.gz` + `.sha256`
-  * **Windows (x86_64):** `.zip` + `.sha256`
-  * **macOS (Apple Silicon `aarch64` & Intel `x86_64`):** `.tar.gz` + `.sha256`
-
-Verify downloaded release binaries with both `.sha256` checksums and GitHub's SLSA provenance attestation:
-
-```bash
-gh attestation verify <downloaded-artifact> --repo ABiswasDev/Ombracrux
-```
-
-> **Release Note:** Active development happens on the `main` branch. If new features or hardening updates have been merged after the latest tagged release, build from `main` or wait for the next tagged release asset.
 
 ---
 
